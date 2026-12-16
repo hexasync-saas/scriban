@@ -404,12 +404,14 @@ Returns the scriban value
 
 #### Exceptions
 
+- `System.Text.Json.JsonException`: The input is invalid JSON or exceeds JsonMaxDepth.
 - `Scriban.Syntax.ScriptRuntimeException`: The shared iteration limit is exceeded.
 - `Scriban.Syntax.ScriptAbortException`: The context's cancellation token is cancelled.
 
 #### Examples
 
 Array elements and object properties, including nested values, share the context's iteration budget.
+`TemplateContext.JsonMaxDepth` limits nested arrays and objects to 256 by default.
 
 > **input** [Try out](/?template=%7B%7B%0A%20%20%20obj%20%3D%20%60%7B%20%22foo%22%3A%20123%20%7D%60%20%7C%20object.from_json%0A%20%20%20obj.foo%0A%7D%7D&model=%7B%7D)
 ```scriban-html
@@ -446,6 +448,9 @@ A JSON representation of the value
 - `System.InvalidOperationException`: The JSON output exceeds LimitToString or the object graph is recursive or too deep.
 
 #### Examples
+
+`TemplateContext.JsonMaxDepth` allows 256 nested objects and arrays by default.
+Scalar values do not count as containers. A nonzero `ObjectRecursionLimit` set by the host also applies.
 
 > **input** [Try out](/?template=%7B%7B%20%7B%20foo%3A%20%22bar%22%2C%20baz%3A%20%5B1%2C%202%2C%203%5D%20%7D%20%7C%20object.to_json%20%7D%7D%0A%7B%7B%20true%20%7C%20object.to_json%20%7D%7D%0A%7B%7B%20null%20%7C%20object.to_json%20%7D%7D&model=%7B%7D)
 ```scriban-html

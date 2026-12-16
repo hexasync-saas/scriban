@@ -20,6 +20,9 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
+#if !SCRIBAN_NO_SYSTEM_TEXT_JSON
+using System.Text.Json;
+#endif
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -149,7 +152,6 @@ namespace Scriban
             LoopLimit = 1000;
             RecursiveLimit = 100;
             LimitToString = 1048576;
-            ObjectRecursionLimit = 20;
             MemberRenamer = StandardMemberRenamer.Default;
 
             RegexTimeOut = TimeSpan.FromSeconds(10);
@@ -283,10 +285,50 @@ namespace Scriban
         /// </remarks>
         public ScriptLimitBehavior OnOutputLimit { get; set; }
 
+        private int? _objectRecursionLimit;
+
         /// <summary>
-        /// Gets or sets the maximum recursion depth while traversing an object graph during the ToString operation.  Default is 20.
+        /// Gets or sets the depth limit for string conversion and array comparison. Defaults to 20.
+        /// An explicitly configured nonzero value also limits <c>object.to_json</c>, counting the leaf value.
         /// </summary>
-        public int ObjectRecursionLimit { get; set; }
+        public int ObjectRecursionLimit
+        {
+            get => _objectRecursionLimit ?? 20;
+            set => _objectRecursionLimit = value;
+        }
+
+        internal int JsonObjectRecursionLimit => _objectRecursionLimit.GetValueOrDefault();
+
+        internal const int DefaultJsonMaxDepth = 256;
+        private int _jsonMaxDepth = DefaultJsonMaxDepth;
+
+        /// <summary>
+        /// Gets or sets the maximum number of nested JSON arrays and objects for
+        /// <c>object.from_json</c> and <c>object.to_json</c>. Defaults to 256.
+        /// Scalar values do not add a level. This setting does not increase <see cref="LoopLimit"/>.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is less than one.</exception>
+        public int JsonMaxDepth
+        {
+            get => _jsonMaxDepth;
+            set => _jsonMaxDepth = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value), "JSON depth must be positive.");
+        }
+
+#if !SCRIBAN_NO_SYSTEM_TEXT_JSON
+        private static readonly JsonSerializerOptions DefaultJsonSerializerOptions = new JsonSerializerOptions { MaxDepth = DefaultJsonMaxDepth + 1 };
+        private JsonSerializerOptions? _jsonSerializerOptions;
+
+        internal JsonSerializerOptions GetJsonSerializerOptions(int depth)
+        {
+            // JsonSerializer checks depth before writing even a scalar. Allow that
+            // last token; Utf8JsonWriter enforces the exact container limit.
+            if (depth == DefaultJsonMaxDepth) return DefaultJsonSerializerOptions;
+            var serializerDepth = depth == int.MaxValue ? depth : depth + 1;
+            if (_jsonSerializerOptions?.MaxDepth != serializerDepth)
+                _jsonSerializerOptions = new JsonSerializerOptions { MaxDepth = serializerDepth };
+            return _jsonSerializerOptions;
+        }
+#endif
 
         /// <summary>
         /// String used for new-line.

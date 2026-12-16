@@ -81,7 +81,8 @@ The following table lists the main `TemplateContext` properties that influence r
 | `OutputLimit` | `null` | Cumulative rendered output limit in UTF-16 characters. `null` follows `LimitToString` for backward compatibility. Set a positive value to decouple it from `LimitToString`, or `0` to disable only the output limit. |
 | `OnStringLimit` | `ScriptLimitBehavior.Truncate` | Controls `ObjectToString` conversions that reach `LimitToString`: append `...`, or throw `ScriptRuntimeException` with `ScriptLimitBehavior.Throw`. Allocation guards in builtins and string multiplication still throw regardless of this setting. |
 | `OnOutputLimit` | `ScriptLimitBehavior.Truncate` | Controls writes that would exceed the effective `OutputLimit`: truncate and append `...` once, or throw `ScriptRuntimeException` with `ScriptLimitBehavior.Throw`. |
-| `ObjectRecursionLimit` | `20` | Caps recursion depth when walking object graphs for string/JSON-style conversion and array comparison, helping avoid very deep structures and reference loops. Set to `0` to disable the limit. |
+| `ObjectRecursionLimit` | `20` | Caps depth for string conversion and array comparison. An explicitly set nonzero value also caps `object.to_json`, counting the leaf value. Set to `0` to disable this extra guard. |
+| `JsonMaxDepth` | `256` | Maximum nested arrays and objects in `object.from_json` and `object.to_json`. Must be positive. Does not change `LoopLimit` or `LimitToString`. |
 | `RegexTimeOut` | `10s` | Maximum execution time for built-in regex operations. Set it to `System.Text.RegularExpressions.Regex.InfiniteMatchTimeout` to disable regex timeouts. |
 | `CancellationToken` | `CancellationToken.None` | Allows rendering/evaluation to be cancelled. Scriban checks this token during evaluation and throws `ScriptAbortException` when cancellation is requested. The other limits bound individual operations but not the total CPU time of a render (for example, recursive functions can make an exponential number of calls within `RecursiveLimit`): for untrusted templates, use a token with a timeout (e.g `new CancellationTokenSource(TimeSpan.FromSeconds(2)).Token`). |
 | `EnableOutput` | `true` | Enables writes to `TemplateContext.Output`. `Template.Evaluate(...)` temporarily disables it so expressions can be evaluated without producing rendered output. |
@@ -154,9 +155,6 @@ the innermost value. For example, formatting `[[1]]` needs a depth of three. Inc
 limit does not change the parser's expression depth or the JSON reader's maximum depth.
 For host imports, `ScriptArray.From` and `ScriptObject.Import` accept a `JsonElement` parsed
 with the host's `JsonDocumentOptions.MaxDepth`.
-`object.to_json` still applies the writer and serializer depth limits from `System.Text.Json`,
-even when `ObjectRecursionLimit` is disabled. Shared children are written once per occurrence;
-a reference back to an ancestor is rejected.
 
 `Clone(true)` copies each occurrence of a shared `ScriptObject` or `ScriptArray` independently.
 A reference back to an ancestor in a graph of these built-in types raises `InvalidOperationException`.
@@ -169,6 +167,28 @@ If both the iteration and object depth limits are disabled, a repeating ancestor
 raises `ScriptRuntimeException` rather than continuing indefinitely. Chained range shifts
 (`<<` and `>>`) keep their source lazy: each shift charges for the items it reads, not
 the single value it inserts.
+
+### Configuring JSON depth
+
+`object.from_json` and `object.to_json` accept up to 256 nested containers by default.
+`[[1]]` has JSON depth two, as does `[[]]`. A scalar does not add a level. A host calling
+`ObjectFunctions.FromJson(null, json)` also gets the 256-level limit.
+
+To handle a trusted input with 1,024 nested arrays containing a single number:
+
+```csharp
+var context = new TemplateContext
+{
+    JsonMaxDepth = 1024,
+    LoopLimit = 2048
+};
+```
+
+`LoopLimit` defaults to 1,000 and counts items and properties, not depth. Increase it only
+when the workload needs more iterations. The default `ObjectRecursionLimit` of 20 no longer
+restricts JSON export. If the host explicitly sets it, its nonzero limit still applies to
+export in addition to `JsonMaxDepth`. Setting it to zero does not disable `JsonMaxDepth`.
+Shared children are written once per occurrence; a reference back to an ancestor is rejected.
 
 ### Reusing a context
 

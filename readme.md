@@ -77,6 +77,7 @@ Scriban can also be used in pure scripting context without templating (`{{` and 
 - Multi-line statements without having to embrace each line by `{{...}}`
 - Safe parser and safe runtime, allowing you to control what objects and functions are exposed
   - Configurable [string and output limits](https://scriban.github.io/docs/runtime/safe-runtime/#configuring-string-and-output-limits-independently), with independent truncation or exception policies, bounded JSON and HTML conversion, and per-run builtin state cleared by `TemplateContext.Reset()`.
+  - `TemplateContext.JsonMaxDepth` limits JSON input and output to 256 nested arrays and objects by default. See [configuring JSON depth](site/docs/runtime/safe-runtime.md#configuring-json-depth) for deeper trusted inputs.
 - **[AOT and trimming compatible](https://scriban.github.io/docs/runtime/aot-support/)** on .NET 8+. `ScriptObject`-based APIs produce zero linker warnings for Native AOT publishing
 
 ## Syntax Coloring

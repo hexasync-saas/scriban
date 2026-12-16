@@ -538,13 +538,15 @@ namespace Scriban.Functions
         /// <summary>
         /// Converts the json to a scriban value. Object, Array, string, etc.
         /// </summary>
-        /// <param name="context">The template context, or null for host conversion without runtime budgets.</param>
+        /// <param name="context">The template context, or null for the default JSON depth without an iteration budget.</param>
         /// <param name="json">The json to deserialize.</param>
         /// <returns>Returns the scriban value</returns>
+        /// <exception cref="T:System.Text.Json.JsonException">The input is invalid JSON or exceeds JsonMaxDepth.</exception>
         /// <exception cref="ScriptRuntimeException">The shared iteration limit is exceeded.</exception>
         /// <exception cref="ScriptAbortException">The context's cancellation token is cancelled.</exception>
         /// <remarks>
         /// Array elements and object properties, including nested values, share the context's iteration budget.
+        /// `TemplateContext.JsonMaxDepth` limits nested arrays and objects to 256 by default.
         ///
         /// ```scriban-html
         /// {{
@@ -562,7 +564,10 @@ namespace Scriban.Functions
             throw new ScriptRuntimeException(context?.CurrentSpan ?? new SourceSpan(), "object.from_json is unavailable when System.Text.Json support is disabled.");
 #else
             context?.CheckAbort();
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                MaxDepth = context?.JsonMaxDepth ?? TemplateContext.DefaultJsonMaxDepth
+            });
             return doc.RootElement.ToScriban(context);
 #endif
         }
@@ -575,6 +580,9 @@ namespace Scriban.Functions
         /// <returns>A JSON representation of the value</returns>
         /// <exception cref="InvalidOperationException">The JSON output exceeds LimitToString or the object graph is recursive or too deep.</exception>
         /// <remarks>
+        /// `TemplateContext.JsonMaxDepth` allows 256 nested objects and arrays by default.
+        /// Scalar values do not count as containers. A nonzero `ObjectRecursionLimit` set by the host also applies.
+        ///
         /// ```scriban-html
         /// {{ { foo: "bar", baz: [1, 2, 3] } | object.to_json }}
         /// {{ true | object.to_json }}
@@ -598,7 +606,9 @@ namespace Scriban.Functions
                 throw new ArgumentOutOfRangeException(nameof(value), "Can not serialize functions to JSON.");
             }
 
-            var writerOptions = new JsonWriterOptions { Indented = false };
+            var maxDepth = context.JsonMaxDepth;
+            var writerOptions = new JsonWriterOptions { MaxDepth = maxDepth };
+            JsonSerializerOptions? serializerOptions = null;
 
             using var stream = new JsonLimitStream(context);
             // Dispose would flush pending tokens on failure and could mask the original
@@ -613,7 +623,7 @@ namespace Scriban.Functions
                 while (true)
                 {
                     context.CheckAbort();
-                    if (context.ObjectRecursionLimit != 0 && parents.Count >= context.ObjectRecursionLimit)
+                    if (context.JsonObjectRecursionLimit != 0 && parents.Count >= context.JsonObjectRecursionLimit)
                         throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
 
                     var type = value?.GetType() ?? typeof(object);
@@ -622,10 +632,7 @@ namespace Scriban.Functions
                     {
                         if (value is string text) StringFunctions.VerifyResultStringLength(context, text.Length);
 #if NET8_0_OR_GREATER
-                        // The default serializer checks its own depth limit even for scalar
-                        // tokens. Defer to it at that boundary and when reflection is disabled.
-                        if (JsonSerializer.IsReflectionEnabledByDefault && writer.CurrentDepth < 64 &&
-                            value is int or long or bool or string)
+                        if (JsonSerializer.IsReflectionEnabledByDefault && value is int or long or bool or string)
                         {
                             switch (value)
                             {
@@ -638,7 +645,8 @@ namespace Scriban.Functions
                         else
 #endif
                         {
-                            JsonSerializer.Serialize(writer, value, type);
+                            serializerOptions ??= context.GetJsonSerializerOptions(maxDepth);
+                            JsonSerializer.Serialize(writer, value, type, serializerOptions);
                         }
                         writer.Flush();
                     }

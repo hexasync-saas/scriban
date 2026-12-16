@@ -450,7 +450,7 @@ public class TestLargeInputs
     [Test]
     public void JsonExportTracksOnlyAncestorsAndClosesEnumeratorsOnFailure()
     {
-        var context = new TemplateContext { ObjectRecursionLimit = 0, LoopLimit = 0, LimitToString = 0 };
+        var context = new TemplateContext { JsonMaxDepth = 1024, ObjectRecursionLimit = 0, LoopLimit = 0, LimitToString = 0 };
         var child = new ScriptObject { ["a"] = new ScriptArray { 1, "x" } };
         Assert.AreEqual("[{\"a\":[1,\"x\"]},{\"a\":[1,\"x\"]}]", ObjectFunctions.ToJson(context, new[] { child, child }));
         object nested = new ScriptArray();
