@@ -509,8 +509,8 @@ namespace Scriban
 
                     while (index < indexEnd)
                     {
-                        var newLineIndex = text.IndexOf('\n', index);
-                        if (newLineIndex < 0 || newLineIndex >= indexEnd)
+                        var newLineIndex = text.IndexOf('\n', index, indexEnd - index);
+                        if (newLineIndex < 0)
                         {
                             // Write indents if necessary
                             if (_previousTextWasNewLine)
@@ -829,26 +829,17 @@ namespace Scriban.Syntax
     {
         private static async ValueTask FlattenBinaryExpressionsAsync(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
         {
-            while (true)
+            foreach (var part in EnumerateParts(expression))
             {
-                if (!(expression is ScriptBinaryExpression binaryExpression))
+                if (part is ScriptBinaryExpression binary)
                 {
-                    expressions.Add(new BinaryExpressionOrOperator(expression, await GetFunctionCallKindAsync(context, expression).ConfigureAwait(false)));
-                    return;
+                    expressions.Add(new BinaryExpressionOrOperator(binary.Operator, (ScriptToken?)binary.OperatorToken?.Clone()));
                 }
-
-                if (binaryExpression.Left is null || binaryExpression.Right is null)
+                else
                 {
-                    throw new ScriptRuntimeException(binaryExpression.Span, "Invalid binary expression while rewriting a scientific expression.");
+                    var operand = (ScriptExpression)part.Clone();
+                    expressions.Add(new BinaryExpressionOrOperator(operand, await GetFunctionCallKindAsync(context, operand).ConfigureAwait(false)));
                 }
-
-                var left = (ScriptExpression)binaryExpression.Left.Clone();
-                var right = (ScriptExpression)binaryExpression.Right.Clone();
-                var token = binaryExpression.OperatorToken is not null ? (ScriptToken)binaryExpression.OperatorToken.Clone() : null;
-                await FlattenBinaryExpressionsAsync(context, left, expressions).ConfigureAwait(false);
-                expressions.Add(new BinaryExpressionOrOperator(binaryExpression.Operator, token));
-                // Iterate on right (equivalent to tail recursive call)
-                expression = right;
             }
         }
 
@@ -1299,6 +1290,7 @@ namespace Scriban.Syntax
                 var loopState = CreateLoopState();
                 context.SetLoopVariable(GetLoopVariable(context), loopState);
                 var it = list.GetEnumerator();
+                using var disposable = it as IDisposable;
                 loopState.SetEnumerable(list, it);
                 bool enteredLoop = false;
                 if (it.MoveNext())

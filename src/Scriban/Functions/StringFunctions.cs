@@ -35,7 +35,12 @@ namespace Scriban.Functions
             return builder;
         }
 
-        private static void ReleaseBuilder(StringBuilder builder) => builder.Length = 0;
+        private static void ReleaseBuilder(StringBuilder builder)
+        {
+            // Do not retain a large one-off transformation for the lifetime of a worker thread.
+            if (builder.Capacity > 8192) _tlsBuilder = null;
+            else builder.Clear();
+        }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="StringFunctions"/> class.
@@ -95,6 +100,12 @@ namespace Scriban.Functions
                 var c = text[i];
                 if (c < 32 || c == '"' || c == '\\')
                 {
+                    if (builder is null)
+                    {
+                        builder = new StringBuilder(text.Length + 10);
+                        if (i > 0) builder.Append(text, 0, i);
+                    }
+
                     string appendText;
                     switch (c)
                     {
@@ -129,14 +140,9 @@ namespace Scriban.Functions
                             appendText = @"\n";
                             break;
                         default:
-                            appendText = @$"\x{(int)c:x2}";
-                            break;
-                    }
-
-                    if (builder is null)
-                    {
-                        builder = new StringBuilder(text.Length + 10);
-                        if (i > 0) builder.Append(text, 0, i);
+                            const string hex = "0123456789abcdef";
+                            builder.Append(@"\x").Append(hex[c >> 4]).Append(hex[c & 15]);
+                            continue;
                     }
 
                     builder.Append(appendText);
@@ -698,14 +704,18 @@ namespace Scriban.Functions
                 return text;
             }
 
+            var suffix = indexOfMatch + match.Length;
+#if NET8_0_OR_GREATER
+            return string.Concat(text.AsSpan(0, indexOfMatch), replaceValue.AsSpan(), text.AsSpan(suffix));
+#else
             var builder = GetTempStringBuilder();
-            builder.Append(text.Substring(0, indexOfMatch));
+            builder.Append(text, 0, indexOfMatch);
             builder.Append(replaceValue);
-            builder.Append(text.Substring(indexOfMatch + match.Length));
-
+            builder.Append(text, suffix, text.Length - suffix);
             var result = builder.ToString();
             ReleaseBuilder(builder);
             return result;
+#endif
         }
 
         /// <summary>

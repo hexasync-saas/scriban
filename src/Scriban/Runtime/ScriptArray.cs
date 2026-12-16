@@ -102,8 +102,13 @@ namespace Scriban.Runtime
             }
         }
 
+        /// <summary>Copies this array and optionally clones its script objects and attached members.</summary>
+        /// <exception cref="InvalidOperationException">A deep copy encounters a cycle of built-in objects or arrays.</exception>
         public virtual IScriptObject Clone(bool deep)
         {
+            if (deep && this is ScriptArray source && source.GetType() == typeof(ScriptArray))
+                return ScriptObject.CloneContainer(source);
+
             var array = (ScriptArray<T>) MemberwiseClone();
             array._values = new List<T>(_values.Count);
             array._script = null;
@@ -138,6 +143,12 @@ namespace Scriban.Runtime
                 }
             }
             return array;
+        }
+
+        internal ScriptObject? AttachedMembers
+        {
+            get => _script;
+            set => _script = value;
         }
 
         public ScriptObject ScriptObject => _script ?? (_script = new ScriptObject() { IsReadOnly = IsReadOnly});
@@ -175,7 +186,8 @@ namespace Scriban.Runtime
         public virtual void Add([AllowNull] T item)
         {
             this.AssertNotReadOnly();
-            ((IList)_values).Add(item);
+            // The public contract accepts null for reference types; keep value types unboxed.
+            _values.Add(item!);
         }
 
         public void AddRange(IEnumerable<T> items)
@@ -557,13 +569,12 @@ namespace Scriban.Runtime
                     }
                     if (intModifier == 0) throw new ScriptRuntimeException(intSpan, "Cannot divide by 0");
 
-                    var newArray = new ScriptArray<T>(array.Count);
-                    for (int i = 0; i < array.Count; i++)
+                    var count = array.Count == 0 ? 0 : 1 + (array.Count - 1) / intModifier;
+                    var newArray = new ScriptArray<T>(count);
+                    // Widen the increment: the last stride can cross Int32.MaxValue.
+                    for (long i = 0; i < array.Count; i += intModifier)
                     {
-                        if ((i % intModifier) == 0)
-                        {
-                            newArray.Add(array[i]);
-                        }
+                        newArray.Add(array[(int)i]);
                     }
 
                     result = newArray;
@@ -805,7 +816,9 @@ namespace Scriban.Runtime
             {
                 if (json.ValueKind == System.Text.Json.JsonValueKind.Array)
                 {
-                    return json.CopyToScriptArray(new ScriptArray());
+                    var result = new ScriptArray(json.GetArrayLength());
+                    json.CopyToScriptArray(result);
+                    return result;
                 }
                 throw new ArgumentException($"Unsupported JsonElement ValueKind `{json.ValueKind}`. Expecting Array.", nameof(obj));
             }

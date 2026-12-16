@@ -194,10 +194,7 @@ namespace Scriban
 
             _keyComparer = keyComparer;
 
-            for (int i = 0; i < _availableReflectionArguments.Length; i++)
-            {
-                _availableReflectionArguments[i] = new object?[i];
-            }
+            _availableReflectionArguments[0] = Array.Empty<object?>();
             _isFunctionCallDisabled = false;
 
             CachedTemplates = new Dictionary<string, Template>();
@@ -885,8 +882,8 @@ namespace Scriban
 
                     while (index < indexEnd)
                     {
-                        var newLineIndex = text.IndexOf('\n', index);
-                        if (newLineIndex < 0 || newLineIndex >= indexEnd)
+                        var newLineIndex = text.IndexOf('\n', index, indexEnd - index);
+                        if (newLineIndex < 0)
                         {
                             // Write indents if necessary
                             if (_previousTextWasNewLine)
@@ -1054,6 +1051,7 @@ namespace Scriban
 
             CachedTemplates.Clear();
             _memberAccessors.Clear();
+            _listAccessors.Clear();
             BuiltinState.Clear();
             ResetOutputLimitTracking();
         }
@@ -1123,11 +1121,11 @@ namespace Scriban
                 throw new ScriptRuntimeException(span, $"Exceeding recursive depth limit, near to stack overflow");
             }
 
-            _callDepth++;
-            if (RecursiveLimit != 0 && _callDepth > RecursiveLimit)
+            if (RecursiveLimit != 0 && _callDepth >= RecursiveLimit)
             {
                 throw new ScriptRuntimeException(span, $"Exceeding number of recursive depth limit `{RecursiveLimit}` for node: `{node}`"); // unit test: 305-func-error2.txt
             }
+            _callDepth++;
         }
 
         public void ExitRecursive(ScriptNode? node)
@@ -1238,6 +1236,9 @@ namespace Scriban
         {
             StepLoop(span, 1, loopType);
         }
+
+        // Only batch default-loop steps when none could fail at a different source span.
+        internal bool CanBatchLoopSteps(int count) => LoopLimit == 0 || _loopStep <= (long)LoopLimit - count;
 
         internal void StepLoop(SourceSpan span, long stepCount, LoopType loopType = LoopType.Default)
         {

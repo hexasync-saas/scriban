@@ -903,16 +903,13 @@ namespace Scriban.Functions
 
             var sortMember = member ?? string.Empty;
             var comparer = SortComparer.Instance;
-            if (string.IsNullOrEmpty(sortMember))
-            {
-                realList = realList.OrderBy(item => item, comparer).ToList();
-            }
-            else
-            {
-                realList = realList.OrderBy(item => GetSortValue(context, span, item, sortMember), comparer).ToList();
-            }
-
-            return new ScriptArray(realList);
+            string[]? path = null;
+            var ordered = string.IsNullOrEmpty(sortMember)
+                ? realList.OrderBy(item => item, comparer)
+                : realList.OrderBy(item => GetSortValue(context, span, item, sortMember, ref path), comparer);
+            var result = new ScriptArray(realList.Count);
+            result.AddRange(ordered);
+            return result;
         }
 
         internal sealed class SortComparer : IComparer<object?>
@@ -1035,14 +1032,15 @@ namespace Scriban.Functions
             }
         }
 
-        private static object? GetSortValue(TemplateContext context, SourceSpan span, object? target, string member)
+        private static object? GetSortValue(TemplateContext context, SourceSpan span, object? target, string member, ref string[]? path)
         {
             if (TryGetSortValue(context, span, target, member, out var value))
             {
                 return value;
             }
 
-            if (member.IndexOf('.') >= 0 && TryGetSortValueByPath(context, span, target, member.Split('.'), out value))
+            path ??= member.IndexOf('.') >= 0 ? member.Split('.') : Array.Empty<string>();
+            if (path.Length > 0 && TryGetSortValueByPath(context, span, target, path, out value))
             {
                 return value;
             }

@@ -178,6 +178,7 @@ namespace Scriban.Syntax
                 var loopState = CreateLoopState();
                 context.SetLoopVariable(GetLoopVariable(context), loopState);
                 var it = list.GetEnumerator();
+                using var disposable = it as IDisposable;
                 loopState.SetEnumerable(list, it);
 
                 bool enteredLoop = false;

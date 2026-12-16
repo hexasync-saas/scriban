@@ -16,54 +16,36 @@ namespace Scriban.Syntax
 #endif
     static class ScriptNodeExtensions
     {
-        public static ScriptNode? FindFirstTerminal(this ScriptNode? node)
+        public static ScriptNode? FindFirstTerminal(this ScriptNode? node) => FindTerminal(node, 1);
+
+        public static ScriptNode? FindLastTerminal(this ScriptNode? node) => FindTerminal(node, -1);
+
+        private static ScriptNode? FindTerminal(ScriptNode? node, int step)
         {
-            if (node is null) return null;
-            if (node is IScriptTerminal)
-            {
-                return node;
-            }
+            if (node is null || node is IScriptTerminal) return node;
 
+            Stack<(ScriptNode Parent, int Next, int Count)>? pending = null;
             var count = node.ChildrenCount;
-            for (int i = 0; i < count; i++)
+            var index = step > 0 ? 0 : count - 1;
+            while (true)
             {
-                var child = node.GetChildren(i);
-                if (child is not null)
+                if ((uint)index >= (uint)count)
                 {
-                    // TODO: could be optimized with a stack
-                    var first = FindFirstTerminal(child);
-                    if (first is not null)
-                    {
-                        return first;
-                    }
+                    if (pending is null || pending.Count == 0) return null;
+                    (node, index, count) = pending.Pop();
+                    continue;
                 }
-            }
-            return null;
-        }
 
-        public static ScriptNode? FindLastTerminal(this ScriptNode? node)
-        {
-            if (node is null) return null;
-            if (node is IScriptTerminal)
-            {
-                return node;
+                var child = node.GetChildren(index);
+                index += step;
+                if (child is null) continue;
+                if (child is IScriptTerminal) return child;
+                if ((uint)index < (uint)count)
+                    (pending ??= new Stack<(ScriptNode, int, int)>()).Push((node, index, count));
+                node = child;
+                count = node.ChildrenCount;
+                index = step > 0 ? 0 : count - 1;
             }
-
-            var count = node.ChildrenCount;
-            for (int i = count - 1; i >= 0; i--)
-            {
-                var child = node.GetChildren(i);
-                if (child is not null)
-                {
-                    // TODO: could be optimized with a stack
-                    var last = FindLastTerminal(child);
-                    if (last is not null)
-                    {
-                        return last;
-                    }
-                }
-            }
-            return null;
         }
 
         public static T RemoveLeadingSpace<T>(this T node) where T : ScriptNode
@@ -73,22 +55,9 @@ namespace Scriban.Syntax
             if (trivias is not null)
             {
                 var triviasBefore = trivias.Before;
-                if (triviasBefore.Count > 0)
-                {
-                    for (int i = 0; i < triviasBefore.Count; i++)
-                    {
-                        var trivia = triviasBefore[i];
-                        if (trivia.Type.IsSpaceOrNewLine())
-                        {
-                            triviasBefore.RemoveAt(i);
-                            i--;
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                }
+                var first = 0;
+                while (first < triviasBefore.Count && triviasBefore[first].Type.IsSpaceOrNewLine()) first++;
+                if (first > 0) triviasBefore.RemoveRange(0, first);
             }
 
             return node;
@@ -147,10 +116,10 @@ namespace Scriban.Syntax
                 var after = trivias.After;
                 if (before)
                 {
-                    for (var i = after.Count - 1; i >= 0; i--)
+                    if (after.Count > 0)
                     {
-                        var trivia = after[i];
-                        destinationNode.InsertTrivia(trivia, false);
+                        var destination = destinationNode.Trivias ??= new ScriptTrivias();
+                        destination.After.InsertRange(0, after);
                     }
                 }
                 else

@@ -147,6 +147,20 @@ Internal HTML and JSON escape buffers can be up to about six times the input len
 Host-provided formatters and serializer hooks remain trusted .NET code and can allocate
 outside these bounds.
 
+### Working with deeply nested models
+
+For trusted nested data, set `ObjectRecursionLimit` high enough for the containers **and**
+the innermost value. For example, formatting `[[1]]` needs a depth of three. Increasing this
+limit does not change the parser's expression depth or the JSON reader's maximum depth.
+For host imports, `ScriptArray.From` and `ScriptObject.Import` accept a `JsonElement` parsed
+with the host's `JsonDocumentOptions.MaxDepth`.
+
+`Clone(true)` copies each occurrence of a shared `ScriptObject` or `ScriptArray` independently.
+A reference back to an ancestor in a graph of these built-in types raises `InvalidOperationException`.
+`TemplateContext.ObjectToString` also rejects such cycles when both depth and string limits
+are disabled. Keep the limits enabled for untrusted data. Custom `Clone` and formatting
+overrides remain responsible for their own recursion and resource use.
+
 ### Reusing a context
 
 Call `TemplateContext.Reset()` between independent uses of a pooled context on the same thread.

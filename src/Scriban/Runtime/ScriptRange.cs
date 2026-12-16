@@ -40,10 +40,7 @@ namespace Scriban.Runtime
 
         public IEnumerator<object?> GetEnumerator()
         {
-            var enumerator = _values.GetEnumerator();
-            while (enumerator.MoveNext()) {
-                yield return enumerator.Current;
-            }
+            foreach (var item in _values) yield return item;
         }
 
         IEnumerator IEnumerable.GetEnumerator()
@@ -463,7 +460,7 @@ namespace Scriban.Runtime
                 return new ScriptRange(right ?? throw new InvalidOperationException("right"));
             }
 
-            return new ScriptRange(ConcatImpl(left, right));
+            return new ScriptRange(new ConcatEnumerable(left, right, null, default));
         }
 
         internal static ScriptRange? Concat(TemplateContext context, SourceSpan span, IEnumerable? left, IEnumerable? right)
@@ -483,30 +480,91 @@ namespace Scriban.Runtime
                 return new ScriptRange(right ?? throw new InvalidOperationException("right"));
             }
 
-            return new ScriptRange(ConcatImpl(context, span, left, right));
+            return new ScriptRange(new ConcatEnumerable(left, right, context, span));
         }
 
-        private static IEnumerable ConcatImpl(IEnumerable left, IEnumerable right)
+        // Resolve each operand only when reached: a host can still modify a range after
+        // composing it. Nested concatenations with a different budget remain independent.
+        private sealed class ConcatEnumerable : IEnumerable
         {
-            foreach (var value in left) yield return value;
-            foreach (var value in right) yield return value;
-        }
+            private readonly IEnumerable _left;
+            private readonly IEnumerable _right;
+            private readonly TemplateContext? _context;
+            private readonly SourceSpan _span;
 
-        private static IEnumerable ConcatImpl(TemplateContext context, SourceSpan span, IEnumerable left, IEnumerable right)
-        {
-            using var loopScope = context.EnterLoopScope();
-            var leftLoopType = GetLoopType(left);
-            foreach (var value in left)
+            public ConcatEnumerable(IEnumerable left, IEnumerable right, TemplateContext? context, SourceSpan span)
             {
-                context.StepLoop(span, leftLoopType);
-                yield return value;
+                _left = left;
+                _right = right;
+                _context = context;
+                _span = span;
             }
 
-            var rightLoopType = GetLoopType(right);
-            foreach (var value in right)
+            public IEnumerator GetEnumerator()
             {
-                context.StepLoop(span, rightLoopType);
-                yield return value;
+                using var scope = _context?.EnterLoopScope();
+                var node = this;
+                var right = false;
+                var onlyEmptyArrays = true;
+                using var parents = new TraversalStack<(ConcatEnumerable Node, bool Right, bool Empty)>();
+                while (true)
+                {
+                    var source = right ? node._right : node._left;
+                    var values = source;
+                    while (values is ScriptRange range && range.GetType() == typeof(ScriptRange))
+                        values = range._values;
+
+                    if (values is ConcatEnumerable child && child._context == _context)
+                    {
+                        _context?.CheckAbort();
+                        parents.Push((node, right, onlyEmptyArrays));
+                        onlyEmptyArrays = true;
+                        node = child;
+                        right = false;
+                        continue;
+                    }
+
+                    // Repeated x = concat(x, x) on empty arrays otherwise visits 2^depth
+                    // leaves. Recheck on every enumeration; never skip a host iterator.
+                    onlyEmptyArrays &= values is Array { Length: 0 } || (values.GetType() == typeof(ScriptArray) && ((ScriptArray)values).Count == 0);
+                    if (_context is null && values is Array { Rank: 1 } array)
+                    {
+                        // Avoid allocating a separate enumerator for every short array in a chain.
+                        var lower = array.GetLowerBound(0);
+                        for (var i = 0; i < array.Length; i++) yield return array.GetValue(lower + i);
+                    }
+                    else
+                    {
+                        var loopType = GetLoopType(source);
+                        foreach (var item in values)
+                        {
+                            if (_context is not null)
+                            {
+                                _context.StepLoop(node._span, loopType);
+                                // Enclosing ranges are non-queryable. Preserve the exact failing
+                                // span if their combined charge could exceed the shared budget.
+                                if (parents.Count > 0)
+                                {
+                                    if (_context.CanBatchLoopSteps(parents.Count))
+                                        _context.StepLoop(_span, parents.Count);
+                                    else
+                                        for (var i = parents.Count - 1; i >= 0; i--) _context.StepLoop(parents[i].Node._span);
+                                }
+                            }
+                            yield return item;
+                        }
+                    }
+
+                    while (right || (onlyEmptyArrays && ReferenceEquals(node._left, node._right)))
+                    {
+                        if (parents.Count == 0) yield break;
+                        var parent = parents.Pop();
+                        node = parent.Node;
+                        right = parent.Right;
+                        onlyEmptyArrays &= parent.Empty;
+                    }
+                    right = true;
+                }
             }
         }
 

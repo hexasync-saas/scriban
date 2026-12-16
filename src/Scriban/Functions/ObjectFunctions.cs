@@ -482,6 +482,16 @@ namespace Scriban.Functions
         {
             if (value is null) return new ScriptArray();
             using var loopScope = context.EnterLoopScope();
+            if (value.GetType() == typeof(ScriptObject))
+            {
+                var values = new ScriptArray();
+                foreach (var entry in ((ScriptObject)value).Store.Values)
+                {
+                    context.StepLoop(context.CurrentSpan);
+                    values.Add(entry.Value);
+                }
+                return values;
+            }
             if (value is IDictionary<string, object?> dictStringObject)
             {
                 var values = new ScriptArray();

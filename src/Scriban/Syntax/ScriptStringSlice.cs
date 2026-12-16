@@ -93,11 +93,10 @@ namespace Scriban.Syntax
             {
                 if (FullText is null) return 0;
 
-                // TODO: optimize with Span for >= netstandard 2.1
                 var hashCode = Length;
-                for (int i = Index; i < Length; i++)
+                for (int i = 0; i < Length; i++)
                 {
-                    hashCode = (hashCode * 397) ^ FullText[i];
+                    hashCode = (hashCode * 397) ^ FullText[Index + i];
                 }
 
                 return hashCode;
