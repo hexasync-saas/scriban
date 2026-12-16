@@ -6,6 +6,8 @@
     <NeutralLanguage>en-US</NeutralLanguage>
     <DefineConstants>$(DefineConstants);SCRIBAN_PUBLIC</DefineConstants>
     <Authors>Alexandre Mutel</Authors>
+    <!-- This fork starts after upstream 7.6.1, even in clones without upstream tags. -->
+    <MinVerMinimumMajorMinor>7.6</MinVerMinimumMajorMinor>
     <TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks>
     <LangVersion>latest</LangVersion>
     <PackageTags>templating;handlebars;liquid</PackageTags>
