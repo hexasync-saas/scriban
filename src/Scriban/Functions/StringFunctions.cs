@@ -10,7 +10,6 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using Scriban.Runtime;
 using Scriban.Syntax;
 
@@ -53,11 +52,7 @@ namespace Scriban.Functions
 
         private static string? EscapeWithLimit(TemplateContext context, string? text)
         {
-            if (text is not null && context.LimitToString > 0 && (long)text.Length * 4 > context.LimitToString)
-            {
-                VerifyResultStringLength(context, GetEscapedLength(text));
-            }
-            return Escape(text);
+            return text is null ? null : EscapeCore(text, context.LimitToString);
         }
 
         private static long GetEscapedLength(string text)
@@ -65,15 +60,8 @@ namespace Scriban.Functions
             long length = text.Length;
             foreach (var c in text)
             {
-                if (c < 32 || c == '"' || c == '\\')
-                {
-                    // See Escape: `\x` + 2 hex digits for control characters without a short escape, otherwise 2 characters
-                    length += c switch
-                    {
-                        '"' or '\\' or '\a' or '\b' or '\t' or '\r' or '\v' or '\f' or '\n' => 1,
-                        _ => 3
-                    };
-                }
+                if (c < 32) length += ControlEscapes[c] == 'x' ? 3 : 1;
+                else if (c is '"' or '\\') length++;
             }
             return length;
         }
@@ -93,69 +81,56 @@ namespace Scriban.Functions
         /// </remarks>
         public static string? Escape(string? text)
         {
-            if (text is null) return text;
-            StringBuilder? builder = null;
-            for (int i = 0; i < text.Length; i++)
+            return text is null ? null : EscapeCore(text, 0);
+        }
+
+        private static string EscapeCore(string text, int limit)
+        {
+            var length = GetEscapedLength(text);
+            VerifyResultStringLength(limit, length);
+            if (length == text.Length) return text;
+#if NET8_0_OR_GREATER
+            return string.Create(checked((int)length), text, static (output, input) =>
+            {
+                var pos = 0;
+                foreach (var c in input)
+                {
+                    if (c >= 32 && c != '"' && c != '\\')
+                    {
+                        output[pos++] = c;
+                        continue;
+                    }
+                    output[pos++] = '\\';
+                    var code = c < 32 ? ControlEscapes[c] : c;
+                    output[pos++] = code;
+                    if (code == 'x')
+                    {
+                        output[pos++] = Hex[c >> 4];
+                        output[pos++] = Hex[c & 15];
+                    }
+                }
+            });
+#else
+            var builder = new StringBuilder(checked((int)length));
+            var runStart = 0;
+            for (var i = 0; i < text.Length; i++)
             {
                 var c = text[i];
-                if (c < 32 || c == '"' || c == '\\')
-                {
-                    if (builder is null)
-                    {
-                        builder = new StringBuilder(text.Length + 10);
-                        if (i > 0) builder.Append(text, 0, i);
-                    }
-
-                    string appendText;
-                    switch (c)
-                    {
-                        case '"':
-                            appendText = @"\""";
-                            break;
-                        case '\\':
-                            appendText = @"\\";
-                            break;
-                        /*case '{':
-                            appendText = @"\{";
-                            break;*/
-                        case '\a':
-                            appendText = @"\a";
-                            break;
-                        case '\b':
-                            appendText = @"\b";
-                            break;
-                        case '\t':
-                            appendText = @"\t";
-                            break;
-                        case '\r':
-                            appendText = @"\r";
-                            break;
-                        case '\v':
-                            appendText = @"\v";
-                            break;
-                        case '\f':
-                            appendText = @"\f";
-                            break;
-                        case '\n':
-                            appendText = @"\n";
-                            break;
-                        default:
-                            const string hex = "0123456789abcdef";
-                            builder.Append(@"\x").Append(hex[c >> 4]).Append(hex[c & 15]);
-                            continue;
-                    }
-
-                    builder.Append(appendText);
-                }
-                else if (builder is not null)
-                {
-                    // TODO: could be more optimized by adding range
-                    builder.Append(c);
-                }
+                if (c >= 32 && c != '"' && c != '\\') continue;
+                if (i > runStart) builder.Append(text, runStart, i - runStart);
+                runStart = i + 1;
+                var code = c < 32 ? ControlEscapes[c] : c;
+                builder.Append('\\').Append(code);
+                if (code == 'x') builder.Append(Hex[c >> 4]).Append(Hex[c & 15]);
             }
-
-            return builder is not null ? builder.ToString() : text;
+            return builder.Append(text, runStart, text.Length - runStart).ToString();
+#endif
         }
+
+        private const string Hex = "0123456789abcdef";
+
+        // U+0007 through U+000D have short escapes. Other C0 controls use \xHH.
+        private const string ControlEscapes = "xxxxxxxabtnvfrxx" + "xxxxxxxxxxxxxxxx";
 
         [ScriptMemberIgnore]
         public static string Append(string? text, string? with)
@@ -683,14 +658,14 @@ namespace Scriban.Functions
 
         [ScriptMemberIgnore]
         public static string ReplaceFirst(string? text, string? match, string? replace, bool fromEnd = false)
-        {
-            if (text is null || text.Length == 0)
-            {
-                return string.Empty;
-            }
+            => ReplaceFirstCore(text, match, replace, fromEnd, 0);
 
+        private static string ReplaceFirstCore(string? text, string? match, string? replace, bool fromEnd, int limit)
+        {
+            if (text is null || text.Length == 0) return string.Empty;
             if (match is null || match.Length == 0)
             {
+                VerifyResultStringLength(limit, text.Length);
                 return text;
             }
             var replaceValue = replace ?? string.Empty;
@@ -701,9 +676,11 @@ namespace Scriban.Functions
 
             if (indexOfMatch < 0)
             {
+                VerifyResultStringLength(limit, text.Length);
                 return text;
             }
 
+            if (limit > 0) VerifyResultStringLength(limit, (long)text.Length - match.Length + replaceValue.Length);
             var suffix = indexOfMatch + match.Length;
 #if NET8_0_OR_GREATER
             return string.Concat(text.AsSpan(0, indexOfMatch), replaceValue.AsSpan(), text.AsSpan(suffix));
@@ -737,9 +714,8 @@ namespace Scriban.Functions
         /// </remarks>
         public static string ReplaceFirst(TemplateContext context, string? text, string? match, string? replace, bool fromEnd = false)
         {
-            var result = ReplaceFirst(text, match, replace, fromEnd);
-            VerifyResultStringLength(context, result.Length);
-            return result;
+            if (context is null) throw new ArgumentNullException(nameof(context));
+            return ReplaceFirstCore(text, match, replace, fromEnd, context.LimitToString);
         }
 
         /// <summary>
@@ -982,12 +958,26 @@ namespace Scriban.Functions
         /// </remarks>
         public static string StripNewlines(string? text)
         {
-            if (string.IsNullOrEmpty(text))
+            if (text is null || text.Length == 0)
             {
                 return string.Empty;
             }
 
-            return Regex.Replace(text, @"\r\n|\r|\n", string.Empty);
+#if NET8_0_OR_GREATER
+            var first = text.AsSpan().IndexOfAny('\r', '\n');
+            if (first < 0) return text;
+            var suffix = text.AsSpan(first);
+            var length = text.Length - suffix.Count('\r') - suffix.Count('\n');
+            return string.Create(length, (text, first), static (output, state) =>
+            {
+                state.text.AsSpan(0, state.first).CopyTo(output);
+                var index = state.first;
+                foreach (var c in state.text.AsSpan(state.first))
+                    if (c is not ('\r' or '\n')) output[index++] = c;
+            });
+#else
+            return text.Replace("\r", string.Empty).Replace("\n", string.Empty);
+#endif
         }
 
         /// <summary>
@@ -1125,10 +1115,11 @@ namespace Scriban.Functions
                 return string.Empty;
             }
 
-            // Scan the words up to the first one past `count`: the text is returned unchanged when there is none
-            var builder = GetTempStringBuilder();
-            int index = 0;
-            int wordCount = 0;
+            // Measure the normalized prefix first. If no word is omitted the original
+            // text (including whitespace) must be returned without a temporary copy.
+            var length = 0;
+            var index = 0;
+            var wordCount = 0;
             while (true)
             {
                 while (index < text.Length && char.IsWhiteSpace(text[index]))
@@ -1136,11 +1127,7 @@ namespace Scriban.Functions
                     index++;
                 }
 
-                if (index == text.Length)
-                {
-                    ReleaseBuilder(builder);
-                    return text;
-                }
+                if (index == text.Length) return text;
 
                 if (wordCount >= count)
                 {
@@ -1153,18 +1140,44 @@ namespace Scriban.Functions
                     index++;
                 }
 
-                if (wordCount > 0)
-                {
-                    builder.Append(' ');
-                }
-
-                builder.Append(text, start, index - start);
+                length += index - start + (wordCount == 0 ? 0 : 1);
                 wordCount++;
             }
-            builder.Append(ellipsis);
-            var result = builder.ToString();
-            ReleaseBuilder(builder);
-            return result;
+            if (length == 0) return ellipsis;
+#if NET8_0_OR_GREATER
+            return string.Create(checked(length + ellipsis.Length), (text, index, ellipsis), static (output, state) =>
+            {
+                var written = 0;
+                var space = false;
+                foreach (var c in state.text.AsSpan(0, state.index))
+                {
+                    if (char.IsWhiteSpace(c))
+                    {
+                        space = written > 0;
+                        continue;
+                    }
+                    if (space) output[written++] = ' ';
+                    output[written++] = c;
+                    space = false;
+                }
+                state.ellipsis.AsSpan().CopyTo(output.Slice(written));
+            });
+#else
+            var builder = new StringBuilder(length + ellipsis.Length);
+            var space = false;
+            for (var i = 0; i < index; i++)
+            {
+                if (char.IsWhiteSpace(text[i]))
+                {
+                    space = builder.Length > 0;
+                    continue;
+                }
+                if (space) builder.Append(' ');
+                builder.Append(text[i]);
+                space = false;
+            }
+            return builder.Append(ellipsis).ToString();
+#endif
         }
 
         /// <summary>

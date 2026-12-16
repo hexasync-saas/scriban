@@ -154,12 +154,21 @@ the innermost value. For example, formatting `[[1]]` needs a depth of three. Inc
 limit does not change the parser's expression depth or the JSON reader's maximum depth.
 For host imports, `ScriptArray.From` and `ScriptObject.Import` accept a `JsonElement` parsed
 with the host's `JsonDocumentOptions.MaxDepth`.
+`object.to_json` still applies the writer and serializer depth limits from `System.Text.Json`,
+even when `ObjectRecursionLimit` is disabled. Shared children are written once per occurrence;
+a reference back to an ancestor is rejected.
 
 `Clone(true)` copies each occurrence of a shared `ScriptObject` or `ScriptArray` independently.
 A reference back to an ancestor in a graph of these built-in types raises `InvalidOperationException`.
 `TemplateContext.ObjectToString` also rejects such cycles when both depth and string limits
 are disabled. Keep the limits enabled for untrusted data. Custom `Clone` and formatting
 overrides remain responsible for their own recursion and resource use.
+
+Comparing nested built-in arrays charges one loop step per pair of elements visited.
+If both the iteration and object depth limits are disabled, a repeating ancestor pair
+raises `ScriptRuntimeException` rather than continuing indefinitely. Chained range shifts
+(`<<` and `>>`) keep their source lazy: each shift charges for the items it reads, not
+the single value it inserts.
 
 ### Reusing a context
 

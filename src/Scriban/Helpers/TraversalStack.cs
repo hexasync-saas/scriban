@@ -17,6 +17,7 @@ namespace Scriban.Helpers
         private T[] _items = Array.Empty<T>();
         public int Count { get; private set; }
         public T this[int index] => _items[index];
+        public ref T Peek() => ref _items[Count - 1];
 
         public void Push(T item)
         {

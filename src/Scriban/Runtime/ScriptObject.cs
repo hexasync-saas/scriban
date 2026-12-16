@@ -491,7 +491,9 @@ namespace Scriban.Runtime
             {
                 if (frame.MoveNext(out var value))
                 {
-                    if (value is IScriptObject child && (child.GetType() == typeof(ScriptObject) || child.GetType() == typeof(ScriptArray)))
+                    if (value is IScriptObject child && (child.GetType() == typeof(ScriptObject) ||
+                        child.GetType() == typeof(ScriptArray) ||
+                        (frame.Source is ScriptArray<object?> && child.GetType() == typeof(ScriptArray<object?>))))
                     {
                         path ??= new HashSet<IScriptObject> { source };
                         if (!path.Add(child)) throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
@@ -500,8 +502,14 @@ namespace Scriban.Runtime
                         continue;
                     }
 
-                    if (value is IScriptObject custom && (frame.Source is ScriptArray || custom is ScriptObject || custom is ScriptArray))
+                    // Array elements use interface dispatch; object members historically
+                    // call the concrete virtual method and leave other IScriptObjects alone.
+                    if (frame.Source is ScriptArray<object?> && value is IScriptObject custom)
                         value = custom.Clone(true);
+                    else if (value is ScriptObject obj)
+                        value = obj.Clone(true);
+                    else if (value is ScriptArray array)
+                        value = array.Clone(true);
                     frame.Add(value);
                 }
                 else
@@ -523,6 +531,7 @@ namespace Scriban.Runtime
             private Dictionary<string, InternalValue>.Enumerator _members;
             private List<object?>.Enumerator _items;
             private bool _copyingAttachedMembers;
+            private readonly bool _arrayReadOnly;
 
             public CloneFrame(IScriptObject source) : this()
             {
@@ -534,8 +543,9 @@ namespace Scriban.Runtime
                 }
                 else
                 {
-                    var array = (ScriptArray)source;
-                    Copy = new ScriptArray(array.Count);
+                    var array = (ScriptArray<object?>)source;
+                    _arrayReadOnly = array.IsReadOnly;
+                    Copy = array is ScriptArray ? new ScriptArray(array.Count) : new ScriptArray<object?>(array.Count);
                     _items = array.GetEnumerator();
                 }
             }
@@ -555,9 +565,9 @@ namespace Scriban.Runtime
                     value = _items.Current;
                     return true;
                 }
-                Copy.IsReadOnly = Source.IsReadOnly;
+                Copy.IsReadOnly = _arrayReadOnly;
                 _copyingAttachedMembers = true;
-                value = ((ScriptArray)Source).AttachedMembers;
+                value = ((ScriptArray<object?>)Source).AttachedMembers;
                 return value is not null;
             }
 
@@ -566,9 +576,9 @@ namespace Scriban.Runtime
                 if (Copy is ScriptObject obj)
                     obj.SetValue(_members.Current.Key, value, _members.Current.Value.IsReadOnly);
                 else if (_copyingAttachedMembers)
-                    ((ScriptArray)Copy).AttachedMembers = (ScriptObject?)value;
+                    ((ScriptArray<object?>)Copy).AttachedMembers = (ScriptObject?)value;
                 else
-                    ((ScriptArray)Copy).Add(value);
+                    ((ScriptArray<object?>)Copy).Add(value);
             }
         }
 

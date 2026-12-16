@@ -320,7 +320,7 @@ namespace Scriban
                 return null;
             }
 
-            var namedArgumentsValues = new Dictionary<string, object?>();
+            Dictionary<string, object?>? namedArgumentsValues = null;
             foreach (var arg in functionCall.Arguments)
             {
                 if (arg is ScriptNamedArgument namedArg)
@@ -332,7 +332,7 @@ namespace Scriban
                     }
 
                     var value = await namedArg.Value.EvaluateAsync(this).ConfigureAwait(false);
-                    namedArgumentsValues[name] = value;
+                    (namedArgumentsValues ??= new Dictionary<string, object?>())[name] = value;
                 }
             }
             return namedArgumentsValues;
@@ -436,12 +436,14 @@ namespace Scriban
             var previousTextWasNewLine = _previousTextWasNewLine;
             CurrentIndent = null;
             PushOutput();
-            // Fetch any named argument values before pushing a new local scope, i.e. use the current context for evaluating the named arguments
-            var namedArgumentsValues = await FetchNamedArgumentsAsync(callerContext).ConfigureAwait(false);
-            // Start new local variables scope
-            PushLocal();
+            var localPushed = false;
             try
             {
+                // Evaluate in the caller's scope, but unwind the output and recursion
+                // frame even when a named argument throws before PushLocal.
+                var namedArgumentsValues = await FetchNamedArgumentsAsync(callerContext).ConfigureAwait(false);
+                PushLocal();
+                localPushed = true;
                 SetValue(ScriptVariable.Arguments, arguments, true, true);
 
                 if (namedArgumentsValues is not null)
@@ -462,7 +464,7 @@ namespace Scriban
             }
             finally
             {
-                PopLocal();
+                if (localPushed) PopLocal();
                 PopOutput();
                 CurrentIndent = previousIndent;
                 _previousTextWasNewLine = previousTextWasNewLine;
@@ -509,7 +511,7 @@ namespace Scriban
 
                     while (index < indexEnd)
                     {
-                        var newLineIndex = text.IndexOf('\n', index, indexEnd - index);
+                        var newLineIndex = text.IndexOf('\n', index, Math.Min(indexEnd, text.Length) - index);
                         if (newLineIndex < 0)
                         {
                             // Write indents if necessary
@@ -829,17 +831,14 @@ namespace Scriban.Syntax
     {
         private static async ValueTask FlattenBinaryExpressionsAsync(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
         {
-            foreach (var part in EnumerateParts(expression))
+            // Probing a function can call host code which mutates the source AST.
+            // Snapshot all operands before the first probe, without cloning subtrees twice.
+            SnapshotParts(expression, expressions);
+            for (var i = 0; i < expressions.Count; i += 2)
             {
-                if (part is ScriptBinaryExpression binary)
-                {
-                    expressions.Add(new BinaryExpressionOrOperator(binary.Operator, (ScriptToken?)binary.OperatorToken?.Clone()));
-                }
-                else
-                {
-                    var operand = (ScriptExpression)part.Clone();
-                    expressions.Add(new BinaryExpressionOrOperator(operand, await GetFunctionCallKindAsync(context, operand).ConfigureAwait(false)));
-                }
+                var operand = expressions[i].Expression!; // In-order parts alternate operands and operators.
+                var kind = await GetFunctionCallKindAsync(context, operand).ConfigureAwait(false);
+                if (kind != FunctionCallKind.None) expressions[i] = new BinaryExpressionOrOperator(operand, kind);
             }
         }
 

@@ -16,6 +16,24 @@ namespace Scriban.Syntax
 #endif
     static class ScriptNodeExtensions
     {
+        internal static string FirstPath(ScriptExpression? node)
+        {
+            // Stop at host-defined nodes so their virtual or explicit implementation runs.
+            while (node is not null)
+            {
+                var type = node.GetType();
+                if (type == typeof(ScriptMemberExpression) || type == typeof(ScriptIsEmptyExpression))
+                    node = ((ScriptMemberExpression)node).Target;
+                else if (type == typeof(ScriptIndexerExpression))
+                    node = ((ScriptIndexerExpression)node).Target;
+                else if (type == typeof(ScriptNestedExpression))
+                    node = ((ScriptNestedExpression)node).Expression;
+                else
+                    return (node as IScriptVariablePath)?.GetFirstPath() ?? string.Empty;
+            }
+            return string.Empty;
+        }
+
         public static ScriptNode? FindFirstTerminal(this ScriptNode? node) => FindTerminal(node, 1);
 
         public static ScriptNode? FindLastTerminal(this ScriptNode? node) => FindTerminal(node, -1);

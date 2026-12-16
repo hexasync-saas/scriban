@@ -905,8 +905,15 @@ namespace Scriban.Functions
             var comparer = SortComparer.Instance;
             string[]? path = null;
             var ordered = string.IsNullOrEmpty(sortMember)
+#if NET8_0_OR_GREATER
+                ? realList.Order(comparer)
+#else
                 ? realList.OrderBy(item => item, comparer)
+#endif
                 : realList.OrderBy(item => GetSortValue(context, span, item, sortMember, ref path), comparer);
+            // Keep the runtime's ToList singleton behavior: some LINQ versions
+            // skip key selection, which otherwise invokes an observable host getter.
+            if (realList.Count == 1 && sortMember.Length != 0) return new ScriptArray(ordered.ToList());
             var result = new ScriptArray(realList.Count);
             result.AddRange(ordered);
             return result;
@@ -937,6 +944,14 @@ namespace Scriban.Functions
 
             private static int CompareNumbers(object x, object y)
             {
+                // Every single and every <=32-bit integer is exact in binary64.
+                // Decimal represents all integral primitives, including ulong, exactly.
+                // Neither shortcut is valid for decimal vs binary fractions or BigInteger.
+                if (x is not (decimal or BigInteger or long or ulong) && y is not (decimal or BigInteger or long or ulong))
+                    return Convert.ToDouble(x).CompareTo(Convert.ToDouble(y));
+                if (x is not (float or double or BigInteger) && y is not (float or double or BigInteger))
+                    return decimal.Compare(Convert.ToDecimal(x), Convert.ToDecimal(y));
+
                 var xOrder = GetOrder(x);
                 var yOrder = GetOrder(y);
                 if (xOrder != FiniteOrder || yOrder != FiniteOrder)
@@ -991,7 +1006,12 @@ namespace Scriban.Functions
 
             private static void GetExactDecimalValue(decimal value, out BigInteger numerator, out BigInteger denominator)
             {
+#if NET8_0_OR_GREATER
+                Span<int> bits = stackalloc int[4];
+                decimal.GetBits(value, bits);
+#else
                 var bits = decimal.GetBits(value);
+#endif
                 var mantissa = new BigInteger((uint)bits[0]);
                 mantissa |= (BigInteger)(uint)bits[1] << 32;
                 mantissa |= (BigInteger)(uint)bits[2] << 64;

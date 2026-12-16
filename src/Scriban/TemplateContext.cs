@@ -882,7 +882,7 @@ namespace Scriban
 
                     while (index < indexEnd)
                     {
-                        var newLineIndex = text.IndexOf('\n', index, indexEnd - index);
+                        var newLineIndex = text.IndexOf('\n', index, Math.Min(indexEnd, text.Length) - index);
                         if (newLineIndex < 0)
                         {
                             // Write indents if necessary
@@ -1545,7 +1545,7 @@ namespace Scriban
                 return null;
             }
 
-            var namedArgumentsValues = new Dictionary<string, object?>();
+            Dictionary<string, object?>? namedArgumentsValues = null;
             foreach (var arg in functionCall.Arguments)
             {
                 if (arg is ScriptNamedArgument namedArg)
@@ -1557,7 +1557,7 @@ namespace Scriban
                     }
 
                     var value = namedArg.Value.Evaluate(this);
-                    namedArgumentsValues[name] = value;
+                    (namedArgumentsValues ??= new Dictionary<string, object?>())[name] = value;
                 }
             }
             return namedArgumentsValues;
@@ -1572,12 +1572,14 @@ namespace Scriban
             var previousTextWasNewLine = _previousTextWasNewLine;
             CurrentIndent = null;
             PushOutput();
-            // Fetch any named argument values before pushing a new local scope, i.e. use the current context for evaluating the named arguments
-            var namedArgumentsValues = FetchNamedArguments(callerContext);
-            // Start new local variables scope
-            PushLocal();
+            var localPushed = false;
             try
             {
+                // Evaluate in the caller's scope, but unwind the output and recursion
+                // frame even when a named argument throws before PushLocal.
+                var namedArgumentsValues = FetchNamedArguments(callerContext);
+                PushLocal();
+                localPushed = true;
                 SetValue(ScriptVariable.Arguments, arguments, true, true);
 
                 if (namedArgumentsValues is not null)
@@ -1598,7 +1600,7 @@ namespace Scriban
             }
             finally
             {
-                PopLocal();
+                if (localPushed) PopLocal();
                 PopOutput();
                 CurrentIndent = previousIndent;
                 _previousTextWasNewLine = previousTextWasNewLine;

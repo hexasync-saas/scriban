@@ -157,7 +157,8 @@ namespace Scriban
         private static bool IsBuiltinContainer([NotNullWhen(true)] object? value)
         {
             var type = value?.GetType();
-            return type == typeof(ScriptArray) || type == typeof(ScriptObject) || type == typeof(List<object?>) || value is object[];
+            return type == typeof(ScriptArray) || type == typeof(ScriptArray<object?>) ||
+                   type == typeof(ScriptObject) || type == typeof(List<object?>) || value is object[];
         }
 
         private string FormatContainer(object value)
@@ -190,9 +191,9 @@ namespace Scriban
                         if (!TryAppendToString(result, name) || !TryAppendToString(result, ": ")) break;
                     }
 
-                    // Primitive numbers cannot re-enter a host formatter. The shared builder
-                    // checks the same remaining prefix budget as a nested string conversion.
-                    if (item is int or long or double or float or decimal)
+                    // Custom cultures can re-enter conversion from GetFormat and must
+                    // see the reserved prefix and numeric depth in ObjectToStringNested.
+                    if (item is (int or long or double or float or decimal) && CurrentCulture.GetType() == typeof(CultureInfo))
                     {
                         if (ObjectRecursionLimit != 0 && _objectToStringLevel >= ObjectRecursionLimit)
                             throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
@@ -243,7 +244,7 @@ namespace Scriban
             {
                 Container = container;
                 First = true;
-                if (container is ScriptArray array) _items = array.GetEnumerator();
+                if (container is ScriptArray<object?> array) _items = array.GetEnumerator();
                 else if (container is List<object?> list) _items = list.GetEnumerator();
                 else if (container is ScriptObject obj) _members = obj.Store.GetEnumerator();
             }

@@ -130,7 +130,7 @@ namespace Scriban.Syntax
 
         public virtual string GetFirstPath()
         {
-            return (Target as IScriptVariablePath)?.GetFirstPath() ?? string.Empty;
+            return ScriptNodeExtensions.FirstPath(Target);
         }
 
         private object? GetTargetObject(TemplateContext context, bool isSet)

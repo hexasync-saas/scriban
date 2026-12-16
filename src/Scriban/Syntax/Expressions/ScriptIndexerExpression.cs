@@ -98,7 +98,7 @@ namespace Scriban.Syntax
 
         public string GetFirstPath()
         {
-            return (Target as IScriptVariablePath)?.GetFirstPath() ?? string.Empty;
+            return ScriptNodeExtensions.FirstPath(Target);
         }
 
         private object? GetOrSetValue(TemplateContext context, object? valueToSet, bool setter)

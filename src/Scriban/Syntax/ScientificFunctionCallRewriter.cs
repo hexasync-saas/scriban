@@ -100,7 +100,7 @@ namespace Scriban.Syntax
             }
         }
 
-        private static void FlattenBinaryExpressions(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
+        private static void SnapshotParts(ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
         {
             foreach (var part in EnumerateParts(expression))
             {
@@ -110,9 +110,21 @@ namespace Scriban.Syntax
                 }
                 else
                 {
-                    var operand = (ScriptExpression)part.Clone();
-                    expressions.Add(new BinaryExpressionOrOperator(operand, GetFunctionCallKind(context, operand)));
+                    expressions.Add(new BinaryExpressionOrOperator((ScriptExpression)part.Clone(), FunctionCallKind.None));
                 }
+            }
+        }
+
+        private static void FlattenBinaryExpressions(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
+        {
+            // Probing a function can call host code which mutates the source AST.
+            // Snapshot all operands before the first probe, without cloning subtrees twice.
+            SnapshotParts(expression, expressions);
+            for (var i = 0; i < expressions.Count; i += 2)
+            {
+                var operand = expressions[i].Expression!; // In-order parts alternate operands and operators.
+                var kind = GetFunctionCallKind(context, operand);
+                if (kind != FunctionCallKind.None) expressions[i] = new BinaryExpressionOrOperator(operand, kind);
             }
         }
 
