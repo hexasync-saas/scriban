@@ -1,4 +1,4 @@
-# scriban [![ci](https://github.com/scriban/scriban/actions/workflows/CI.yml/badge.svg)](https://github.com/scriban/scriban/actions/workflows/CI.yml) [![Coverage Status](https://coveralls.io/repos/github/scriban/scriban/badge.svg?branch=master)](https://coveralls.io/github/scriban/scriban?branch=master) [![NuGet](https://img.shields.io/nuget/v/Scriban.svg)](https://www.nuget.org/packages/Scriban/)
+# scriban [![ci](https://github.com/hexasync-saas/scriban/actions/workflows/CI.yml/badge.svg)](https://github.com/hexasync-saas/scriban/actions/workflows/CI.yml) [![Coverage Status](https://coveralls.io/repos/github/scriban/scriban/badge.svg?branch=master)](https://coveralls.io/github/scriban/scriban?branch=master) [![NuGet](https://img.shields.io/nuget/v/Scriban.svg)](https://www.nuget.org/packages/Scriban/)
 
 <img align="right" width="160px" height="160px" src="img/scriban.png">
 
@@ -87,6 +87,7 @@ You can install the [Scriban Extension for Visual Studio Code](https://marketpla
 ## Documentation
 
 The full documentation is available at **https://scriban.github.io**.
+For this fork, see [Publishing a HexaSync package](#publishing-a-hexasync-package).
 
 ## Installation
 
@@ -99,6 +100,13 @@ dotnet add package Scriban
 The package targets `netstandard2.0` and `net8.0`, so it works with .NET 6+, .NET Framework 4.7.2+, and other compatible runtimes.
 
 Also the [Scriban.Signed](https://www.nuget.org/packages/Scriban.Signed/) NuGet package provides signed assemblies.
+
+### Publishing a HexaSync package
+
+1. Open a PR against `hexasync-saas/scriban:master`. [Build](.github/workflows/CI.yml) compiles both packages, checks source embedding, runs the tests and Trivy, and packs without publishing.
+2. After the checks pass and AgentFlow approves the **same head SHA**, publish a GitHub **pre-release** targeting that SHA. Use a new tag such as `7.6.2-pre.1`. Stable tags use `7.6.2`; a leading `v` is optional. A draft or a tag push alone does not publish packages.
+3. Check [deploy](.github/workflows/deploy.yml) for that tag. It repeats the build and publishes `Scriban` and `Scriban.Signed` to [HexaSync NuGet](https://nuget.hexasync.com/), not nuget.org. Only the publish step needs `NEXUS_NUGET_KEY`. Verify both package versions in the feed.
+4. If a push fails, correct the feed access and rerun the failed job. Existing versions are skipped, not replaced. For changed code, review the new SHA and use a new tag.
 
 ## Source Embedding
 
