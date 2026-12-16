@@ -829,16 +829,17 @@ namespace Scriban.Syntax
         /// </summary>
         internal partial class ScientificFunctionCallRewriter
     {
-        private static async ValueTask FlattenBinaryExpressionsAsync(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
+        private static async ValueTask FlattenBinaryExpressionsAsync(TemplateContext context, ScriptBinaryExpression expression, List<BinaryExpressionOrOperator> expressions)
         {
-            // Probing a function can call host code which mutates the source AST.
-            // Snapshot all operands before the first probe, without cloning subtrees twice.
-            SnapshotParts(expression, expressions);
+            // The original traversal cloned both operands and the token before probing,
+            // but read the root operator only after the last left-hand probe.
+            var rootIndex = SnapshotParts(expression, expressions);
             for (var i = 0; i < expressions.Count; i += 2)
             {
                 var operand = expressions[i].Expression!; // In-order parts alternate operands and operators.
                 var kind = await GetFunctionCallKindAsync(context, operand).ConfigureAwait(false);
                 if (kind != FunctionCallKind.None) expressions[i] = new BinaryExpressionOrOperator(operand, kind);
+                if (i + 1 == rootIndex) expressions[rootIndex] = new BinaryExpressionOrOperator(expression.Operator, expressions[rootIndex].OperatorToken);
             }
         }
 

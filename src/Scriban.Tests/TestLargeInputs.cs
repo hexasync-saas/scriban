@@ -511,6 +511,40 @@ public class TestLargeInputs
     }
 
     [Test]
+    public async Task ScientificRewriteUsesTheHostVisitorForNestedBinaryOperands()
+    {
+        var child = new SubstitutedBinary { Left = new ScriptLiteral(2), Operator = ScriptBinaryOperator.Multiply, Right = new ScriptLiteral(3) };
+        var root = new ScriptBinaryExpression { Left = child, Operator = ScriptBinaryOperator.Multiply, Right = new ScriptLiteral(4) };
+        var context = new TemplateContext { UseScientific = true };
+        Assert.AreEqual(28, root.Evaluate(context));
+        Assert.AreEqual(28, await root.EvaluateAsync(context));
+    }
+
+    private sealed class SubstitutedBinary : ScriptBinaryExpression
+    {
+        public override TResult Accept<TResult>(ScriptVisitor<TResult> visitor) => visitor.Visit(new ScriptLiteral(7));
+    }
+
+    [Test]
+    public async Task ScientificRootOperatorIsReadBetweenLeftAndRightProbes()
+    {
+        var root = new ScriptBinaryExpression
+        {
+            Left = new ScriptVariableGlobal("x"), Operator = ScriptBinaryOperator.Multiply, Right = new ScriptVariableGlobal("y")
+        };
+        var context = new TemplateContext { UseScientific = true };
+        context.TryGetVariable = (TemplateContext _, SourceSpan _, ScriptVariable variable, out object? value) =>
+        {
+            var left = variable.Name == "x";
+            root.Operator = left ? ScriptBinaryOperator.Add : ScriptBinaryOperator.Multiply;
+            value = left ? 2 : 3;
+            return true;
+        };
+        Assert.AreEqual(5, root.Evaluate(context));
+        Assert.AreEqual(5, await root.EvaluateAsync(context));
+    }
+
+    [Test]
     public async Task FailingIncludeArgumentsUnwindBeforeTheNextRender()
     {
         var caller = new ScriptFunctionCall();

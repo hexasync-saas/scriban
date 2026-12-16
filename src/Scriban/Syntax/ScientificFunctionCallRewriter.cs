@@ -77,54 +77,46 @@ namespace Scriban.Syntax
             }
         }
 
-        // In-order traversal of the original tree. Clone only the pieces that will be
-        // reparented, not every overlapping subtree on the way down.
-        private static IEnumerable<ScriptExpression> EnumerateParts(ScriptExpression expression)
+        // Traverse built-in binary nodes in order without cloning overlapping subtrees.
+        // A host visitor can replace a derived binary operand with a different expression.
+        private static int SnapshotParts(ScriptBinaryExpression root, List<BinaryExpressionOrOperator> expressions)
         {
             var pending = new Stack<ScriptBinaryExpression>();
+            var rootIndex = -1;
+            ScriptExpression current = root;
             while (true)
             {
-                while (expression is ScriptBinaryExpression binary)
+                while (current is ScriptBinaryExpression binary)
                 {
                     if (binary.Left is null || binary.Right is null)
                         throw new ScriptRuntimeException(binary.Span, "Invalid binary expression while rewriting a scientific expression.");
                     pending.Push(binary);
-                    expression = binary.Left;
+                    current = SnapshotOperand(binary.Left);
                 }
 
-                yield return expression;
-                if (pending.Count == 0) yield break;
+                expressions.Add(new BinaryExpressionOrOperator(current, FunctionCallKind.None));
+                if (pending.Count == 0) return rootIndex;
                 var parent = pending.Pop();
-                yield return parent;
-                expression = parent.Right ?? throw new ScriptRuntimeException(parent.Span, "Invalid binary expression while rewriting a scientific expression.");
+                if (ReferenceEquals(parent, root)) rootIndex = expressions.Count;
+                expressions.Add(new BinaryExpressionOrOperator(parent.Operator, (ScriptToken?)parent.OperatorToken?.Clone()));
+                current = SnapshotOperand(parent.Right ?? throw new ScriptRuntimeException(parent.Span, "Invalid binary expression while rewriting a scientific expression."));
             }
+
+            static ScriptExpression SnapshotOperand(ScriptExpression operand) =>
+                operand.GetType() == typeof(ScriptBinaryExpression) ? operand : (ScriptExpression)operand.Clone();
         }
 
-        private static void SnapshotParts(ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
+        private static void FlattenBinaryExpressions(TemplateContext context, ScriptBinaryExpression expression, List<BinaryExpressionOrOperator> expressions)
         {
-            foreach (var part in EnumerateParts(expression))
-            {
-                if (part is ScriptBinaryExpression binary)
-                {
-                    expressions.Add(new BinaryExpressionOrOperator(binary.Operator, (ScriptToken?)binary.OperatorToken?.Clone()));
-                }
-                else
-                {
-                    expressions.Add(new BinaryExpressionOrOperator((ScriptExpression)part.Clone(), FunctionCallKind.None));
-                }
-            }
-        }
-
-        private static void FlattenBinaryExpressions(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
-        {
-            // Probing a function can call host code which mutates the source AST.
-            // Snapshot all operands before the first probe, without cloning subtrees twice.
-            SnapshotParts(expression, expressions);
+            // The original traversal cloned both operands and the token before probing,
+            // but read the root operator only after the last left-hand probe.
+            var rootIndex = SnapshotParts(expression, expressions);
             for (var i = 0; i < expressions.Count; i += 2)
             {
                 var operand = expressions[i].Expression!; // In-order parts alternate operands and operators.
                 var kind = GetFunctionCallKind(context, operand);
                 if (kind != FunctionCallKind.None) expressions[i] = new BinaryExpressionOrOperator(operand, kind);
+                if (i + 1 == rootIndex) expressions[rootIndex] = new BinaryExpressionOrOperator(expression.Operator, expressions[rootIndex].OperatorToken);
             }
         }
 
