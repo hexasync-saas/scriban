@@ -58,11 +58,7 @@ namespace Scriban.Runtime
         public ScriptArray(T[] array)
         {
             if (array is null) throw new ArgumentNullException(nameof(array));
-            _values = new List<T>(array.Length);
-            for (int i = 0; i < array.Length; i++)
-            {
-                _values.Add(array[i]);
-            }
+            _values = new List<T>(array);
         }
 
         /// <summary>
@@ -102,13 +98,18 @@ namespace Scriban.Runtime
             }
         }
 
+        /// <summary>Copies this array and optionally clones its script objects and attached members.</summary>
+        /// <exception cref="InvalidOperationException">A deep copy encounters a cycle of built-in objects or arrays.</exception>
         public virtual IScriptObject Clone(bool deep)
         {
+            if (deep && (GetType() == typeof(ScriptArray) || GetType() == typeof(ScriptArray<object?>)))
+                return ScriptObject.CloneContainer(this);
+
             var array = (ScriptArray<T>) MemberwiseClone();
-            array._values = new List<T>(_values.Count);
             array._script = null;
             if (deep)
             {
+                array._values = new List<T>(_values.Count);
                 foreach (var value in _values)
                 {
                     var fromValue = value;
@@ -127,10 +128,7 @@ namespace Scriban.Runtime
             }
             else
             {
-                foreach (var value in _values)
-                {
-                    array._values.Add(value);
-                }
+                array._values = new List<T>(_values);
 
                 if (_script is not null)
                 {
@@ -138,6 +136,12 @@ namespace Scriban.Runtime
                 }
             }
             return array;
+        }
+
+        internal ScriptObject? AttachedMembers
+        {
+            get => _script;
+            set => _script = value;
         }
 
         public ScriptObject ScriptObject => _script ?? (_script = new ScriptObject() { IsReadOnly = IsReadOnly});
@@ -165,7 +169,7 @@ namespace Scriban.Runtime
                 // Auto-expand the array in case of accessing a range outside the current value
                 for (int i = _values.Count; i <= index; i++)
                 {
-                    ((IList)_values).Add(GetDefaultValue());
+                    _values.Add(default!); // Empty positions have the default value of T.
                 }
 
                 ((IList)_values)[index] = value;
@@ -175,7 +179,8 @@ namespace Scriban.Runtime
         public virtual void Add([AllowNull] T item)
         {
             this.AssertNotReadOnly();
-            ((IList)_values).Add(item);
+            // The public contract accepts null for reference types; keep value types unboxed.
+            _values.Add(item!);
         }
 
         public void AddRange(IEnumerable<T> items)
@@ -241,7 +246,7 @@ namespace Scriban.Runtime
             // Auto-expand the array in case of accessing a range outside the current value
             for (int i = _values.Count; i < index; i++)
             {
-                ((IList)_values).Add(GetDefaultValue());
+                _values.Add(default!); // Empty positions have the default value of T.
             }
 
             ((IList)_values).Insert(index, item);
@@ -557,13 +562,12 @@ namespace Scriban.Runtime
                     }
                     if (intModifier == 0) throw new ScriptRuntimeException(intSpan, "Cannot divide by 0");
 
-                    var newArray = new ScriptArray<T>(array.Count);
-                    for (int i = 0; i < array.Count; i++)
+                    var count = array.Count == 0 ? 0 : 1 + (array.Count - 1) / intModifier;
+                    var newArray = new ScriptArray<T>(count);
+                    // Widen the increment: the last stride can cross Int32.MaxValue.
+                    for (long i = 0; i < array.Count; i += intModifier)
                     {
-                        if ((i % intModifier) == 0)
-                        {
-                            newArray.Add(array[i]);
-                        }
+                        newArray.Add(array[(int)i]);
                     }
 
                     result = newArray;
@@ -616,43 +620,54 @@ namespace Scriban.Runtime
 
         private static bool CompareTo(TemplateContext context, SourceSpan span, ScriptBinaryOperator op, ScriptArray<T> left, ScriptArray<T> right)
         {
-            // Compare the length first
-            var compare = left.Count.CompareTo(right.Count);
-            switch (op)
-            {
-                case ScriptBinaryOperator.CompareEqual:
-                    if (compare != 0) return false;
-                    break;
-                case ScriptBinaryOperator.CompareNotEqual:
-                    if (compare != 0) return true;
-                    if (left.Count == 0) return false;
-                    break;
-                case ScriptBinaryOperator.CompareLessOrEqual:
-                case ScriptBinaryOperator.CompareLess:
-                    if (compare < 0) return true;
-                    if (compare > 0) return false;
-                    if (left.Count == 0 && op == ScriptBinaryOperator.CompareLess) return false;
-                    break;
-                case ScriptBinaryOperator.CompareGreaterOrEqual:
-                case ScriptBinaryOperator.CompareGreater:
-                    if (compare < 0) return false;
-                    if (compare > 0) return true;
-                    if (left.Count == 0 && op == ScriptBinaryOperator.CompareGreater) return false;
-                    break;
-                default:
-                    throw new ScriptRuntimeException(span, $"The operator `{op.ToText()}` is not supported between {context.GetTypeName(left)} and {context.GetTypeName(right)}.");
-            }
+            if (CompareLengths(op, left.Count, right.Count) is bool decided) return decided;
 
-            // Otherwise we need to compare each element
-            // Nested comparisons are bounded by ObjectRecursionLimit and each element counts against LoopLimit
             using var loopScope = context.EnterLoopScope();
+            TraversalStack<(ScriptArray<T> Left, ScriptArray<T> Right, int Index)>? parents = null;
+            var index = 0;
             context.EnterObjectCompare(span);
             try
             {
-                for (int i = 0; i < left.Count; i++)
+                while (true)
                 {
+                    if (index >= left.Count)
+                    {
+                        if (parents is null || parents.Count == 0) return true;
+                        context.ExitObjectCompare();
+                        (left, right, index) = parents.Pop();
+                        continue;
+                    }
+
                     context.StepLoop(span);
-                    if (ScriptBinaryExpression.Evaluate(context, span, op, left[i], right[i]) is not true)
+                    var a = left[index];
+                    var b = right[index++];
+                    // Only bypass binary dispatch for two exact built-in arrays of
+                    // the same element type. Host overrides still run in source order.
+                    if (a is ScriptArray<T> childLeft && b is ScriptArray<T> childRight &&
+                        IsBuiltin(childLeft) && IsBuiltin(childRight))
+                    {
+                        if (CompareLengths(op, childLeft.Count, childRight.Count) is bool result)
+                        {
+                            if (!result) return false;
+                            continue;
+                        }
+
+                        parents ??= new TraversalStack<(ScriptArray<T>, ScriptArray<T>, int)>();
+                        context.EnterObjectCompare(span);
+                        parents.Push((left, right, index));
+                        if (context.ObjectRecursionLimit == 0 && context.LoopLimit == 0)
+                        {
+                            // Floyd's slow cursor is already in the DFS path at half
+                            // the child depth. Compare identities, never sibling values.
+                            var slow = parents[parents.Count / 2];
+                            if (ReferenceEquals(slow.Left, childLeft) && ReferenceEquals(slow.Right, childRight))
+                                throw new ScriptRuntimeException(span, "Structure is too deeply nested or contains reference loops.");
+                        }
+                        left = childLeft;
+                        right = childRight;
+                        index = 0;
+                    }
+                    else if (ScriptBinaryExpression.Evaluate(context, span, op, a, b) is not true)
                     {
                         return false;
                     }
@@ -661,9 +676,35 @@ namespace Scriban.Runtime
             finally
             {
                 context.ExitObjectCompare();
+                if (parents is not null)
+                {
+                    for (var i = 0; i < parents.Count; i++) context.ExitObjectCompare();
+                    parents.Dispose();
+                }
             }
 
-            return true;
+            static bool IsBuiltin(ScriptArray<T> array) =>
+                array.GetType() == typeof(ScriptArray) || array.GetType() == typeof(ScriptArray<T>);
+        }
+
+        // Equal lengths still require element-wise comparison (including the depth
+        // check for two empty arrays) unless the operator is strictly false on empty.
+        internal static bool? CompareLengths(ScriptBinaryOperator op, int left, int right)
+        {
+            if (left == right)
+            {
+                if (left == 0 && op is ScriptBinaryOperator.CompareNotEqual or ScriptBinaryOperator.CompareLess or ScriptBinaryOperator.CompareGreater)
+                    return false;
+                return null;
+            }
+            return op switch
+            {
+                ScriptBinaryOperator.CompareEqual => false,
+                ScriptBinaryOperator.CompareNotEqual => true,
+                ScriptBinaryOperator.CompareLess or ScriptBinaryOperator.CompareLessOrEqual => left < right,
+                ScriptBinaryOperator.CompareGreater or ScriptBinaryOperator.CompareGreaterOrEqual => left > right,
+                _ => throw new ArgumentOutOfRangeException(nameof(op))
+            };
         }
 
         public Type ElementType => typeof(T);
@@ -739,16 +780,6 @@ namespace Scriban.Runtime
             return (T)Convert.ChangeType(value, typeof(T));
         }
 
-        [return: MaybeNull]
-        private static T GetDefaultValue()
-        {
-            if (default(T) is null)
-            {
-                return default;
-            }
-
-            return default;
-        }
     }
 
 #if SCRIBAN_PUBLIC
@@ -805,7 +836,9 @@ namespace Scriban.Runtime
             {
                 if (json.ValueKind == System.Text.Json.JsonValueKind.Array)
                 {
-                    return json.CopyToScriptArray(new ScriptArray());
+                    var result = new ScriptArray(json.GetArrayLength());
+                    json.CopyToScriptArray(result);
+                    return result;
                 }
                 throw new ArgumentException($"Unsupported JsonElement ValueKind `{json.ValueKind}`. Expecting Array.", nameof(obj));
             }

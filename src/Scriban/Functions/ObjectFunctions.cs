@@ -482,6 +482,16 @@ namespace Scriban.Functions
         {
             if (value is null) return new ScriptArray();
             using var loopScope = context.EnterLoopScope();
+            if (value.GetType() == typeof(ScriptObject))
+            {
+                var values = new ScriptArray();
+                foreach (var entry in ((ScriptObject)value).Store.Values)
+                {
+                    context.StepLoop(context.CurrentSpan);
+                    values.Add(entry.Value);
+                }
+                return values;
+            }
             if (value is IDictionary<string, object?> dictStringObject)
             {
                 var values = new ScriptArray();
@@ -528,13 +538,15 @@ namespace Scriban.Functions
         /// <summary>
         /// Converts the json to a scriban value. Object, Array, string, etc.
         /// </summary>
-        /// <param name="context">The template context, or null for host conversion without runtime budgets.</param>
+        /// <param name="context">The template context, or null for the default JSON depth without an iteration budget.</param>
         /// <param name="json">The json to deserialize.</param>
         /// <returns>Returns the scriban value</returns>
+        /// <exception cref="T:System.Text.Json.JsonException">The input is invalid JSON or exceeds JsonMaxDepth.</exception>
         /// <exception cref="ScriptRuntimeException">The shared iteration limit is exceeded.</exception>
         /// <exception cref="ScriptAbortException">The context's cancellation token is cancelled.</exception>
         /// <remarks>
         /// Array elements and object properties, including nested values, share the context's iteration budget.
+        /// `TemplateContext.JsonMaxDepth` limits nested arrays and objects to 256 by default.
         ///
         /// ```scriban-html
         /// {{
@@ -552,7 +564,10 @@ namespace Scriban.Functions
             throw new ScriptRuntimeException(context?.CurrentSpan ?? new SourceSpan(), "object.from_json is unavailable when System.Text.Json support is disabled.");
 #else
             context?.CheckAbort();
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                MaxDepth = context?.JsonMaxDepth ?? TemplateContext.DefaultJsonMaxDepth
+            });
             return doc.RootElement.ToScriban(context);
 #endif
         }
@@ -565,6 +580,9 @@ namespace Scriban.Functions
         /// <returns>A JSON representation of the value</returns>
         /// <exception cref="InvalidOperationException">The JSON output exceeds LimitToString or the object graph is recursive or too deep.</exception>
         /// <remarks>
+        /// `TemplateContext.JsonMaxDepth` allows 256 nested objects and arrays by default.
+        /// Scalar values do not count as containers. A nonzero `ObjectRecursionLimit` set by the host also applies.
+        ///
         /// ```scriban-html
         /// {{ { foo: "bar", baz: [1, 2, 3] } | object.to_json }}
         /// {{ true | object.to_json }}
@@ -588,120 +606,171 @@ namespace Scriban.Functions
                 throw new ArgumentOutOfRangeException(nameof(value), "Can not serialize functions to JSON.");
             }
 
-            var writerOptions = new JsonWriterOptions { Indented = false };
+            var maxDepth = context.JsonMaxDepth;
+            var writerOptions = new JsonWriterOptions { MaxDepth = maxDepth };
+            JsonSerializerOptions? serializerOptions = null;
 
             using var stream = new JsonLimitStream(context);
             // Dispose would flush pending tokens on failure and could mask the original
             // cancellation/iteration exception with a second string-limit exception.
             // This stream-backed writer only owns managed buffers.
             var writer = new Utf8JsonWriter(stream, writerOptions);
-            var path = new HashSet<object>(ReferenceEqualityComparer.Default);
             using var loopScope = context.EnterLoopScope();
-
-            WriteValue(context, writer, value, 0, path);
-            writer.Flush();
-
-            var json = Encoding.UTF8.GetString(stream.GetBuffer(), 0, checked((int)stream.Length));
-            return json;
-
-            static void WriteValue(TemplateContext context, Utf8JsonWriter writer, object? value, int depth, HashSet<object> path)
+            using var parents = new TraversalStack<JsonFrame>();
+            HashSet<object>? path = null;
+            try
             {
-                context.CheckAbort();
-                try
+                while (true)
                 {
-                    RuntimeHelpers.EnsureSufficientExecutionStack();
-                }
-                catch (InsufficientExecutionStackException)
-                {
-                    throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
-                }
-
-                depth++;
-                if (context.ObjectRecursionLimit != 0 && depth > context.ObjectRecursionLimit)
-                {
-                    throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
-                }
-
-                var type = value?.GetType() ?? typeof(object);
-                var shouldTrackPath = value is not null && !type.IsValueType && !(value is string);
-                var addedToPath = false;
-
-                if (shouldTrackPath && value is not null)
-                {
-                    addedToPath = path.Add(value);
-                    if (!addedToPath)
-                    {
+                    context.CheckAbort();
+                    if (context.JsonObjectRecursionLimit != 0 && parents.Count >= context.JsonObjectRecursionLimit)
                         throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
-                    }
-                }
 
-                try
-                {
-                    // Bound a single string token before Utf8JsonWriter reserves its escape buffer.
-                    if (value is string text)
+                    var type = value?.GetType() ?? typeof(object);
+                    if (value is null or string or bool || type.IsPrimitiveOrDecimal() ||
+                        (value is IFormattable && value is not IScriptObject))
                     {
-                        StringFunctions.VerifyResultStringLength(context, text.Length);
-                    }
-
-                    if (
-                        value is null ||
-                        value is string ||
-                        value is bool ||
-                        type.IsPrimitiveOrDecimal() ||
-                        value is IFormattable && !(value is IScriptObject) // handles types like System.DateTime
-                    )
-                    {
-                        JsonSerializer.Serialize(writer, value, type);
-                    }
-                    else if (value is IList || type.IsArray)
-                    {
-                        writer.WriteStartArray();
-                        var list = context.ToList(context.CurrentSpan, value);
-                        if (list is not null)
+                        if (value is string text) StringFunctions.VerifyResultStringLength(context, text.Length);
+#if NET8_0_OR_GREATER
+                        if (JsonSerializer.IsReflectionEnabledByDefault && value is int or long or bool or string)
                         {
-                            foreach (var x in list)
+                            switch (value)
                             {
-                                context.StepLoop(context.CurrentSpan);
-                                WriteValue(context, writer, x, depth, path);
+                                case int i: writer.WriteNumberValue(i); break;
+                                case long l: writer.WriteNumberValue(l); break;
+                                case bool b: writer.WriteBooleanValue(b); break;
+                                case string s: writer.WriteStringValue(s); break;
                             }
                         }
-                        writer.WriteEndArray();
+                        else
+#endif
+                        {
+                            serializerOptions ??= context.GetJsonSerializerOptions(maxDepth);
+                            JsonSerializer.Serialize(writer, value, type, serializerOptions);
+                        }
+                        writer.Flush();
                     }
                     else
                     {
-                        writer.WriteStartObject();
-                        var accessor = context.GetMemberAccessor(value);
-                        foreach (var member in accessor.GetMembers(context, context.CurrentSpan, value))
-                        {
-                            context.StepLoop(context.CurrentSpan);
-                            if (accessor.TryGetValue(context, context.CurrentSpan, value, member, out var memberValue))
-                            {
-                                StringFunctions.VerifyResultStringLength(context, member.Length);
-                                writer.WritePropertyName(member);
-                                writer.Flush();
-                                WriteValue(context, writer, memberValue, depth, path);
-                            }
-                        }
-                        writer.WriteEndObject();
+                        if (!type.IsValueType && !(path ??= new HashSet<object>(ReferenceEqualityComparer.Default)).Add(value))
+                            throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
+                        parents.Push(new JsonFrame(context, writer, value));
                     }
-                    // Flush each token/container so the writer cannot accumulate an unbounded document.
-                    writer.Flush();
-                }
-                finally
-                {
-                    if (addedToPath)
+
+                    // Resume the nearest unfinished container. Never read ahead across
+                    // a flush: a string-limit failure must precede the next host getter.
+                    while (parents.Count != 0)
                     {
-                        if (value is not null)
-                        {
-                            path.Remove(value);
-                        }
+                        if (parents.Peek().TryRead(context, writer, out value)) break;
+                        var frame = parents.Pop();
+                        frame.Dispose();
+                        if (frame.IsArray) writer.WriteEndArray();
+                        else writer.WriteEndObject();
+                        writer.Flush();
+                        path?.Remove(frame.Container);
                     }
+                    if (parents.Count == 0) break;
                 }
             }
+            finally
+            {
+                // As with nested foreach, unwind every enumerator even when a host
+                // disposer throws. The outermost disposal failure takes precedence.
+                Exception? failure = null;
+                while (parents.Count > 0)
+                {
+                    try { parents.Pop().Dispose(); }
+                    catch (Exception error) { failure = error; }
+                }
+                if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+            return Encoding.UTF8.GetString(stream.GetBuffer(), 0, checked((int)stream.Length));
 #endif
         }
 
 #if !SCRIBAN_NO_SYSTEM_TEXT_JSON
+        private struct JsonFrame : IDisposable
+        {
+            public readonly object Container;
+            private readonly IEnumerator? _items;
+            private readonly IObjectAccessor? _accessor;
+
+            private Dictionary<string, ScriptObject.InternalValue>.Enumerator _members;
+
+            public JsonFrame(TemplateContext context, Utf8JsonWriter writer, object container) : this()
+            {
+                Container = container;
+                if (container is IList)
+                {
+                    writer.WriteStartArray();
+                    _accessor = null;
+                    _items = context.ToList(context.CurrentSpan, container)?.GetEnumerator();
+                }
+                else
+                {
+                    writer.WriteStartObject();
+                    _accessor = context.GetMemberAccessor(container);
+                    // Read each built-in pair once. Keep host member access, including
+                    // custom comparer callbacks, on the normal accessor path.
+                    if (_accessor == ScriptObjectAccessor.Default && container.GetType() == typeof(ScriptObject) &&
+                        ((ScriptObject)container).Store.Comparer == EqualityComparer<string>.Default)
+                        _members = ((ScriptObject)container).Store.GetEnumerator();
+                    else
+                        _items = _accessor.GetMembers(context, context.CurrentSpan, container).GetEnumerator();
+                }
+            }
+
+            public bool IsArray => _accessor is null;
+
+            public bool TryRead(TemplateContext context, Utf8JsonWriter writer, out object? value)
+            {
+                if (_accessor is null)
+                {
+                    if (_items is not null && _items.MoveNext())
+                    {
+                        value = _items.Current;
+                        context.StepLoop(context.CurrentSpan);
+                        return true;
+                    }
+                }
+                else if (_items is null)
+                {
+                    if (_members.MoveNext())
+                    {
+                        context.StepLoop(context.CurrentSpan);
+                        var pair = _members.Current;
+                        WriteKey(context, writer, pair.Key);
+                        value = pair.Value.Value;
+                        return true;
+                    }
+                }
+                else
+                {
+                    // Use generic Current, just like foreach over GetMembers.
+                    var names = (IEnumerator<string>)_items;
+                    while (names.MoveNext())
+                    {
+                        var member = names.Current;
+                        context.StepLoop(context.CurrentSpan);
+                        if (!_accessor.TryGetValue(context, context.CurrentSpan, Container, member, out value)) continue;
+                        WriteKey(context, writer, member);
+                        return true;
+                    }
+                }
+                value = null;
+                return false;
+            }
+
+            private static void WriteKey(TemplateContext context, Utf8JsonWriter writer, string member)
+            {
+                StringFunctions.VerifyResultStringLength(context, member.Length);
+                writer.WritePropertyName(member);
+                writer.Flush();
+            }
+
+            public void Dispose() => (_items as IDisposable)?.Dispose();
+        }
+
         private sealed class JsonLimitStream : MemoryStream
         {
             private readonly TemplateContext _context;

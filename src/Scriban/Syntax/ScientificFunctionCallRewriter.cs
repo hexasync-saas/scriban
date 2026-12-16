@@ -50,47 +50,76 @@ namespace Scriban.Syntax
             return ParseBinaryExpressionTree(iterator, 0, false);
         }
 
-        private static bool HasImplicitBinaryExpression(ScriptExpression? expression)
+        private static bool HasImplicitBinaryExpression(ScriptBinaryExpression expression)
         {
-            if (expression is ScriptBinaryExpression binaryExpression)
-            {
-                if (binaryExpression.OperatorToken is null && binaryExpression.Operator == ScriptBinaryOperator.Multiply)
-                {
-                    return true;
-                }
-
-                return HasImplicitBinaryExpression(binaryExpression.Left) || HasImplicitBinaryExpression(binaryExpression.Right);
-            }
-            return false;
-        }
-        
-        private static void FlattenBinaryExpressions(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
-        {
+            // Most expressions are simple chains. Only branches need a pending sibling.
+            Stack<ScriptBinaryExpression>? pending = null;
             while (true)
             {
-                if (!(expression is ScriptBinaryExpression binaryExpression))
+                if (expression.OperatorToken is null && expression.Operator == ScriptBinaryOperator.Multiply)
+                    return true;
+
+                if (expression.Left is ScriptBinaryExpression left)
                 {
-                    expressions.Add(new BinaryExpressionOrOperator(expression, GetFunctionCallKind(context, expression)));
-                    return;
+                    if (expression.Right is ScriptBinaryExpression sibling)
+                        (pending ??= new Stack<ScriptBinaryExpression>()).Push(sibling);
+                    expression = left;
                 }
-
-                if (binaryExpression.Left is null || binaryExpression.Right is null)
+                else if (expression.Right is ScriptBinaryExpression right)
                 {
-                    throw new ScriptRuntimeException(binaryExpression.Span, "Invalid binary expression while rewriting a scientific expression.");
+                    expression = right;
                 }
-
-                var left = (ScriptExpression)binaryExpression.Left.Clone();
-                var right = (ScriptExpression)binaryExpression.Right.Clone();
-                var token = binaryExpression.OperatorToken is not null ? (ScriptToken)binaryExpression.OperatorToken.Clone() : null;
-                FlattenBinaryExpressions(context, left, expressions);
-
-                expressions.Add(new BinaryExpressionOrOperator(binaryExpression.Operator, token));
-
-                // Iterate on right (equivalent to tail recursive call)
-                expression = right;
+                else if (pending is not null && pending.Count > 0)
+                {
+                    expression = pending.Pop();
+                }
+                else return false;
             }
         }
-        
+
+        // Traverse built-in binary nodes in order without cloning overlapping subtrees.
+        // A host visitor can replace a derived binary operand with a different expression.
+        private static int SnapshotParts(ScriptBinaryExpression root, List<BinaryExpressionOrOperator> expressions)
+        {
+            var pending = new Stack<ScriptBinaryExpression>();
+            var rootIndex = -1;
+            ScriptExpression current = root;
+            while (true)
+            {
+                while (current is ScriptBinaryExpression binary)
+                {
+                    if (binary.Left is null || binary.Right is null)
+                        throw new ScriptRuntimeException(binary.Span, "Invalid binary expression while rewriting a scientific expression.");
+                    pending.Push(binary);
+                    current = SnapshotOperand(binary.Left);
+                }
+
+                expressions.Add(new BinaryExpressionOrOperator(current, FunctionCallKind.None));
+                if (pending.Count == 0) return rootIndex;
+                var parent = pending.Pop();
+                if (ReferenceEquals(parent, root)) rootIndex = expressions.Count;
+                expressions.Add(new BinaryExpressionOrOperator(parent.Operator, (ScriptToken?)parent.OperatorToken?.Clone()));
+                current = SnapshotOperand(parent.Right ?? throw new ScriptRuntimeException(parent.Span, "Invalid binary expression while rewriting a scientific expression."));
+            }
+
+            static ScriptExpression SnapshotOperand(ScriptExpression operand) =>
+                operand.GetType() == typeof(ScriptBinaryExpression) ? operand : (ScriptExpression)operand.Clone();
+        }
+
+        private static void FlattenBinaryExpressions(TemplateContext context, ScriptBinaryExpression expression, List<BinaryExpressionOrOperator> expressions)
+        {
+            // The original traversal cloned both operands and the token before probing,
+            // but read the root operator only after the last left-hand probe.
+            var rootIndex = SnapshotParts(expression, expressions);
+            for (var i = 0; i < expressions.Count; i += 2)
+            {
+                var operand = expressions[i].Expression!; // In-order parts alternate operands and operators.
+                var kind = GetFunctionCallKind(context, operand);
+                if (kind != FunctionCallKind.None) expressions[i] = new BinaryExpressionOrOperator(operand, kind);
+                if (i + 1 == rootIndex) expressions[rootIndex] = new BinaryExpressionOrOperator(expression.Operator, expressions[rootIndex].OperatorToken);
+            }
+        }
+
         private static ScriptExpression ParseBinaryExpressionTree(BinaryExpressionIterator it, int precedence, bool isExpectingExpression)
         {
             ScriptExpression? leftOperand = null;

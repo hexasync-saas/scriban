@@ -344,7 +344,7 @@ namespace Scriban.Runtime
             }
         }
 
-        private static bool IsSimpleKey(string key)
+        internal static bool IsSimpleKey(string key)
         {
             if (string.IsNullOrEmpty(key)) return false;
 
@@ -444,8 +444,11 @@ namespace Scriban.Runtime
         /// Clones the content of this object.
         /// </summary>
         /// <param name="deep">If set to <c>true</c> all <see cref="ScriptObject"/> and <see cref="ScriptArray"/> will be cloned and copied recursively</param>
+        /// <exception cref="InvalidOperationException">A deep copy encounters a cycle of built-in objects or arrays.</exception>
         public virtual IScriptObject Clone(bool deep)
         {
+            if (deep && GetType() == typeof(ScriptObject)) return CloneContainer(this);
+
             var toObject = (ScriptObject)MemberwiseClone();
             toObject.Store = new Dictionary<string, InternalValue>(Store.Count);
             if (deep)
@@ -475,6 +478,108 @@ namespace Scriban.Runtime
                 }
             }
             return toObject;
+        }
+
+        // Only exact built-in types enter this traversal. Derived objects still own
+        // their virtual Clone implementation, including any extra state they carry.
+        internal static IScriptObject CloneContainer(IScriptObject source)
+        {
+            var frame = new CloneFrame(source);
+            using var parents = new TraversalStack<CloneFrame>();
+            HashSet<IScriptObject>? path = null;
+            while (true)
+            {
+                if (frame.MoveNext(out var value))
+                {
+                    if (value is IScriptObject child && (child.GetType() == typeof(ScriptObject) ||
+                        child.GetType() == typeof(ScriptArray) ||
+                        (frame.Source is ScriptArray<object?> && child.GetType() == typeof(ScriptArray<object?>))))
+                    {
+                        path ??= new HashSet<IScriptObject> { source };
+                        if (!path.Add(child)) throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
+                        parents.Push(frame);
+                        frame = new CloneFrame(child);
+                        continue;
+                    }
+
+                    // Array elements use interface dispatch; object members historically
+                    // call the concrete virtual method and leave other IScriptObjects alone.
+                    if (frame.Source is ScriptArray<object?> && value is IScriptObject custom)
+                        value = custom.Clone(true);
+                    else if (value is ScriptObject obj)
+                        value = obj.Clone(true);
+                    else if (value is ScriptArray array)
+                        value = array.Clone(true);
+                    frame.Add(value);
+                }
+                else
+                {
+                    if (parents.Count == 0) return frame.Copy;
+                    // A parent is pushed only after recording the child on the active path.
+                    path!.Remove(frame.Source);
+                    var completed = frame.Copy;
+                    frame = parents.Pop();
+                    frame.Add(completed);
+                }
+            }
+        }
+
+        private struct CloneFrame
+        {
+            public readonly IScriptObject Source;
+            public readonly IScriptObject Copy;
+            private Dictionary<string, InternalValue>.Enumerator _members;
+            private List<object?>.Enumerator _items;
+            private bool _copyingAttachedMembers;
+            private readonly bool _arrayReadOnly;
+
+            public CloneFrame(IScriptObject source) : this()
+            {
+                Source = source;
+                if (source is ScriptObject obj)
+                {
+                    Copy = new ScriptObject(obj.Count) { IsReadOnly = obj.IsReadOnly };
+                    _members = obj.Store.GetEnumerator();
+                }
+                else
+                {
+                    var array = (ScriptArray<object?>)source;
+                    _arrayReadOnly = array.IsReadOnly;
+                    Copy = array is ScriptArray ? new ScriptArray(array.Count) : new ScriptArray<object?>(array.Count);
+                    _items = array.GetEnumerator();
+                }
+            }
+
+            public bool MoveNext(out object? value)
+            {
+                value = null;
+                if (Source is ScriptObject)
+                {
+                    if (!_members.MoveNext()) return false;
+                    value = _members.Current.Value.Value;
+                    return true;
+                }
+                if (_copyingAttachedMembers) return false;
+                if (_items.MoveNext())
+                {
+                    value = _items.Current;
+                    return true;
+                }
+                Copy.IsReadOnly = _arrayReadOnly;
+                _copyingAttachedMembers = true;
+                value = ((ScriptArray<object?>)Source).AttachedMembers;
+                return value is not null;
+            }
+
+            public void Add(object? value)
+            {
+                if (Copy is ScriptObject obj)
+                    obj.SetValue(_members.Current.Key, value, _members.Current.Value.IsReadOnly);
+                else if (_copyingAttachedMembers)
+                    ((ScriptArray<object?>)Copy).AttachedMembers = (ScriptObject?)value;
+                else
+                    ((ScriptArray<object?>)Copy).Add(value);
+            }
         }
 
         public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()

@@ -40,15 +40,21 @@ namespace Scriban.Runtime
 
         public IEnumerator<object?> GetEnumerator()
         {
-            var enumerator = _values.GetEnumerator();
-            while (enumerator.MoveNext()) {
-                yield return enumerator.Current;
-            }
+            foreach (var item in Unwrap(_values)) yield return item;
         }
 
         IEnumerator IEnumerable.GetEnumerator()
         {
-            return ((IEnumerable) _values).GetEnumerator();
+            return Unwrap(_values).GetEnumerator();
+        }
+
+        // Resolve wrappers on use, not construction: any intermediate range can be mutated.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private static IEnumerable Unwrap(IEnumerable source)
+        {
+            while (source is ScriptRange range && range.GetType() == typeof(ScriptRange))
+                source = range._values;
+            return source;
         }
 
         public Type ElementType => typeof(object);
@@ -291,61 +297,10 @@ namespace Scriban.Runtime
         }
 
         public static ScriptRange ShiftLeft(IEnumerable left, object? value)
-        {
-            return new ScriptRange(ShiftLeftImpl(left, value));
-        }
-
-        private static ScriptRange ShiftLeft(TemplateContext context, SourceSpan span, IEnumerable left, object? value)
-        {
-            return new ScriptRange(ShiftLeftImpl(context, span, left, value));
-        }
-
-        private static IEnumerable ShiftLeftImpl(IEnumerable left, object? value)
-        {
-            foreach (var o in left) yield return o;
-            yield return value;
-        }
-
-        private static IEnumerable ShiftLeftImpl(TemplateContext context, SourceSpan span, IEnumerable left, object? value)
-        {
-            using var loopScope = context.EnterLoopScope();
-            var loopType = GetLoopType(left);
-            foreach (var o in left)
-            {
-                context.StepLoop(span, loopType);
-                yield return o;
-            }
-            yield return value;
-        }
+            => new ScriptRange(new ConcatEnumerable(left, value, null, default, singleRight: true));
 
         public static ScriptRange ShiftRight(object? value, IEnumerable right)
-        {
-            return new ScriptRange(ShiftRightImpl(value, right));
-        }
-
-        private static ScriptRange ShiftRight(TemplateContext context, SourceSpan span, object? value, IEnumerable right)
-        {
-            return new ScriptRange(ShiftRightImpl(context, span, value, right));
-        }
-
-        private static IEnumerable ShiftRightImpl(object? value, IEnumerable right)
-        {
-            yield return value;
-            foreach (var o in right) yield return o;
-        }
-
-        private static IEnumerable ShiftRightImpl(TemplateContext context, SourceSpan span, object? value, IEnumerable right)
-        {
-            using var loopScope = context.EnterLoopScope();
-            yield return value;
-
-            var loopType = GetLoopType(right);
-            foreach (var o in right)
-            {
-                context.StepLoop(span, loopType);
-                yield return o;
-            }
-        }
+            => new ScriptRange(new ConcatEnumerable(value, right, null, default, singleRight: false));
 
         public static ScriptRange Multiply(IEnumerable left, int count)
         {
@@ -463,7 +418,7 @@ namespace Scriban.Runtime
                 return new ScriptRange(right ?? throw new InvalidOperationException("right"));
             }
 
-            return new ScriptRange(ConcatImpl(left, right));
+            return new ScriptRange(new ConcatEnumerable(left, right, null, default));
         }
 
         internal static ScriptRange? Concat(TemplateContext context, SourceSpan span, IEnumerable? left, IEnumerable? right)
@@ -483,30 +438,115 @@ namespace Scriban.Runtime
                 return new ScriptRange(right ?? throw new InvalidOperationException("right"));
             }
 
-            return new ScriptRange(ConcatImpl(context, span, left, right));
+            return new ScriptRange(new ConcatEnumerable(left, right, context, span));
         }
 
-        private static IEnumerable ConcatImpl(IEnumerable left, IEnumerable right)
+        // Resolve each operand only when reached: a host can still modify a range after
+        // composing it. Nested concatenations with a different budget remain independent.
+        private sealed class ConcatEnumerable : IEnumerable<object?>
         {
-            foreach (var value in left) yield return value;
-            foreach (var value in right) yield return value;
-        }
+            private readonly object? _left;
+            private readonly object? _right;
+            // A shift injects one value (even an enumerable or null), not a second sequence.
+            private readonly bool? _singleRight;
+            private readonly TemplateContext? _context;
+            private readonly SourceSpan _span;
 
-        private static IEnumerable ConcatImpl(TemplateContext context, SourceSpan span, IEnumerable left, IEnumerable right)
-        {
-            using var loopScope = context.EnterLoopScope();
-            var leftLoopType = GetLoopType(left);
-            foreach (var value in left)
+            public ConcatEnumerable(object? left, object? right, TemplateContext? context, SourceSpan span, bool? singleRight = null)
             {
-                context.StepLoop(span, leftLoopType);
-                yield return value;
+                _left = left;
+                _right = right;
+                _context = context;
+                _span = span;
+                _singleRight = singleRight;
             }
 
-            var rightLoopType = GetLoopType(right);
-            foreach (var value in right)
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+            public IEnumerator<object?> GetEnumerator()
             {
-                context.StepLoop(span, rightLoopType);
-                yield return value;
+                using var scope = _context?.EnterLoopScope();
+                var node = this;
+                var right = false;
+                var onlyEmptyArrays = true;
+                using var parents = new TraversalStack<(ConcatEnumerable Node, bool Right, bool Empty)>();
+                while (true)
+                {
+                    var operand = right ? node._right : node._left;
+                    if (node._singleRight == right)
+                    {
+                        // The shift only charges for the source, never the injected value.
+                        onlyEmptyArrays = false;
+                        ChargeParents(parents);
+                        yield return operand;
+                    }
+                    else
+                    {
+                        var source = (IEnumerable)operand!;
+                        var values = Unwrap(source);
+                        if (values is ConcatEnumerable child && child._context == _context)
+                        {
+                            parents.Push((node, right, onlyEmptyArrays));
+                            onlyEmptyArrays = true;
+                            node = child;
+                            right = false;
+                            continue;
+                        }
+
+                        onlyEmptyArrays &= values is Array { Length: 0 } || (values.GetType() == typeof(ScriptArray) && ((ScriptArray)values).Count == 0);
+                        if (_context is null && values is object?[] objects)
+                        {
+                            foreach (var item in objects) yield return item;
+                        }
+                        else if (_context is null && values.GetType() == typeof(int[]))
+                        {
+                            // The CLR also accepts uint[] and enum arrays in an `is int[]`
+                            // test. Only box as int for an exact int array.
+                            foreach (var item in (int[])values) yield return item;
+                        }
+                        else if (_context is null && values is Array { Rank: 1 } array)
+                        {
+                            var lower = array.GetLowerBound(0);
+                            for (var i = 0; i < array.Length; i++) yield return array.GetValue(lower + i);
+                        }
+                        else
+                        {
+                            var loopType = GetLoopType(source);
+                            foreach (var item in values)
+                            {
+                                if (_context is not null)
+                                {
+                                    _context.StepLoop(node._span, loopType);
+                                    ChargeParents(parents);
+                                }
+                                yield return item;
+                            }
+                        }
+                    }
+
+                    // Skip a repeated empty subtree only after proving it consists of pure
+                    // built-in leaves. A host iterator must run again, even if it was empty.
+                    while (right || (onlyEmptyArrays && node._singleRight is null &&
+                           ReferenceEquals(Unwrap((IEnumerable)node._left!), Unwrap((IEnumerable)node._right!))))
+                    {
+                        if (parents.Count == 0) yield break;
+                        var parent = parents.Pop();
+                        node = parent.Node;
+                        right = parent.Right;
+                        onlyEmptyArrays &= parent.Empty;
+                    }
+                    right = true;
+                }
+            }
+
+            private void ChargeParents(TraversalStack<(ConcatEnumerable Node, bool Right, bool Empty)> parents)
+            {
+                if (_context is null || parents.Count == 0) return;
+                // Replay inner-to-outer only if an intermediate span can fail.
+                if (_context.CanBatchLoopSteps(parents.Count))
+                    _context.StepLoop(_span, parents.Count);
+                else
+                    for (var i = parents.Count - 1; i >= 0; i--) _context.StepLoop(parents[i].Node._span);
             }
         }
 
@@ -684,7 +724,7 @@ namespace Scriban.Runtime
                     {
                         throw new ScriptRuntimeException(leftSpan, "Expecting an array for the left argument.");
                     }
-                    result = ShiftLeft(context, span, leftArray, rightValue);
+                    result = new ScriptRange(new ConcatEnumerable(leftArray, rightValue, context, span, singleRight: true));
                     return true;
 
                 case ScriptBinaryOperator.ShiftRight:
@@ -692,7 +732,7 @@ namespace Scriban.Runtime
                     {
                         throw new ScriptRuntimeException(rightSpan, "Expecting an array for the right argument.");
                     }
-                    result = ShiftRight(context, span, leftValue, rightArray);
+                    result = new ScriptRange(new ConcatEnumerable(leftValue, rightArray, context, span, singleRight: false));
                     return true;
             }
 
@@ -710,34 +750,8 @@ namespace Scriban.Runtime
             var leftItems = MaterializeValues(context, span, left);
             var rightItems = MaterializeValues(context, span, right);
 
-            // Compare the length first
-            var leftCount = leftItems.Count;
-            var rightCount = rightItems.Count;
-            var compare = leftCount.CompareTo(rightCount);
-            switch (op)
-            {
-                case ScriptBinaryOperator.CompareEqual:
-                    if (compare != 0) return false;
-                    break;
-                case ScriptBinaryOperator.CompareNotEqual:
-                    if (compare != 0) return true;
-                    if (leftCount == 0) return false;
-                    break;
-                case ScriptBinaryOperator.CompareLessOrEqual:
-                case ScriptBinaryOperator.CompareLess:
-                    if (compare < 0) return true;
-                    if (compare > 0) return false;
-                    if (leftCount == 0 && op == ScriptBinaryOperator.CompareLess) return false;
-                    break;
-                case ScriptBinaryOperator.CompareGreaterOrEqual:
-                case ScriptBinaryOperator.CompareGreater:
-                    if (compare < 0) return false;
-                    if (compare > 0) return true;
-                    if (leftCount == 0 && op == ScriptBinaryOperator.CompareGreater) return false;
-                    break;
-                default:
-                    throw new ScriptRuntimeException(span, $"The operator `{op.ToText()}` is not supported between {context.GetTypeName(left)} and {context.GetTypeName(right)}.");
-            }
+            if (ScriptArray<object?>.CompareLengths(op, leftItems.Count, rightItems.Count) is bool decided)
+                return decided;
 
             // Otherwise we need to compare each element
             // Nested comparisons are bounded by ObjectRecursionLimit
@@ -857,14 +871,21 @@ namespace Scriban.Runtime
 
         public bool Contains(object? item)
         {
-            if (_values is IList list) return list.Contains(item);
-            return _values.Cast<object>().Any(value => value == item);
+            var values = Unwrap(_values);
+            if (values is IList list) return list.Contains(item);
+            return values.Cast<object>().Any(value => value == item);
         }
 
         public void CopyTo(object?[] array, int arrayIndex)
         {
-            if (_values is IList list) list.CopyTo(array, arrayIndex);
-
+            var values = Unwrap(_values);
+            if (values is IList list && IsBuiltinList(list))
+            {
+                list.CopyTo(array, arrayIndex);
+                return;
+            }
+            // Preserve host callbacks on each wrapper, including non-repeatable sources.
+            if (_values is IList host) host.CopyTo(array, arrayIndex);
             foreach (var value in _values)
             {
                 array[arrayIndex++] = value;
@@ -884,10 +905,20 @@ namespace Scriban.Runtime
             return contains;
         }
 
+        // Host collections can expose different CopyTo and iteration semantics.
+        private static bool IsBuiltinList(ICollection values) =>
+            values is Array || values.GetType() == typeof(ScriptArray) ||
+            values.GetType() == typeof(ScriptArray<object?>) || values.GetType() == typeof(List<object?>);
+
         void ICollection.CopyTo(Array array, int index)
         {
-            if (_values is ICollection list) list.CopyTo(array, index);
-
+            var values = Unwrap(_values);
+            if (values is ICollection list && IsBuiltinList(list))
+            {
+                list.CopyTo(array, index);
+                return;
+            }
+            if (_values is ICollection host) host.CopyTo(array, index);
             foreach (var value in _values)
             {
                 array.SetValue(value, index++);
@@ -898,8 +929,9 @@ namespace Scriban.Runtime
         {
             get
             {
-                if (_values is IList list) return list.Count;
-                return _values.Cast<object>().Count();
+                var values = Unwrap(_values);
+                if (values is IList list) return list.Count;
+                return values.Cast<object>().Count();
             }
         }
 
@@ -911,9 +943,10 @@ namespace Scriban.Runtime
 
         public int IndexOf(object? item)
         {
-            if (_values is IList list) return list.IndexOf(item);
+            var values = Unwrap(_values);
+            if (values is IList list) return list.IndexOf(item);
             int index = 0;
-            foreach (var value in _values)
+            foreach (var value in values)
             {
                 if (value == item) return index;
                 index++;
@@ -954,8 +987,9 @@ namespace Scriban.Runtime
         {
             get
             {
-                if (_values is IList list) return list[index];
-                return _values.Cast<object>().ElementAtOrDefault(index);
+                var values = Unwrap(_values);
+                if (values is IList list) return list[index];
+                return values.Cast<object>().ElementAtOrDefault(index);
             }
 
             set

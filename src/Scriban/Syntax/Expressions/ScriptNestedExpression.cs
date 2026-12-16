@@ -121,7 +121,7 @@ namespace Scriban.Syntax
 
         public string GetFirstPath()
         {
-            return (Expression as IScriptVariablePath)?.GetFirstPath() ?? string.Empty;
+            return ScriptNodeExtensions.FirstPath(Expression);
         }
     }
 }

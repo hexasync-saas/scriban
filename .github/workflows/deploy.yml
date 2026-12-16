@@ -1,0 +1,36 @@
+name: deploy
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'hexasync-saas/scriban'
+    uses: ./.github/workflows/CI.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v8
+        with:
+          name: scriban-packages
+          path: nupkg
+      - name: Push Scriban packages to HexaSync NuGet
+        env:
+          NEXUS_NUGET_KEY: ${{ secrets.NEXUS_NUGET_KEY }}
+        run: |
+          : "${NEXUS_NUGET_KEY:?Missing HexaSync NuGet key}"
+          version=${GITHUB_REF_NAME#v}
+          packages=("nupkg/Scriban.$version.nupkg" "nupkg/Scriban.Signed.$version.nupkg")
+          for package in "${packages[@]}"; do test -s "$package"; done
+          for package in "${packages[@]}"; do
+            dotnet nuget push "$package" --source https://nuget.hexasync.com/ --skip-duplicate --api-key "$NEXUS_NUGET_KEY"
+          done

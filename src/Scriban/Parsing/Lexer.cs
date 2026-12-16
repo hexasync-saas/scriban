@@ -1098,7 +1098,7 @@ namespace Scriban.Parsing
             if (!_tryMatchCustomToken(Text, _position, out var matchLength, out var matchTokenType)) return false;
 
             if (matchLength <= 0) throw new InvalidOperationException($"Invalid match length ({matchLength}) for custom token must be > 0");
-            if (_position.Offset + matchLength > Text.Length) throw new InvalidOperationException($"Invalid match length ({matchLength}) out of range of the input text.");
+            if (matchLength > Text.Length - _position.Offset) throw new InvalidOperationException($"Invalid match length ({matchLength}) out of range of the input text.");
             if (matchTokenType < TokenType.Custom && matchTokenType > TokenType.Custom9)
                 throw new InvalidOperationException($"Invalid token type {matchTokenType}. Expecting between {nameof(TokenType)}.{TokenType.Custom} ... {nameof(TokenType)}.{TokenType.Custom9}.");
 

@@ -127,9 +127,11 @@ namespace Scriban
                 _objectToStringLevel++;
                 if (ObjectRecursionLimit != 0 && _objectToStringLevel > ObjectRecursionLimit)
                     throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
-                var result = formatScriptObject && value is ScriptObject scriptObject
-                    ? scriptObject.ToStringCore(this)
-                    : ObjectToStringImpl(value, nested);
+                var result = IsBuiltinContainer(value) && (GetType() == typeof(TemplateContext) || GetType() == typeof(LiquidTemplateContext))
+                    ? FormatContainer(value)
+                    : formatScriptObject && value is ScriptObject scriptObject
+                        ? scriptObject.ToStringCore(this)
+                        : ObjectToStringImpl(value, nested);
                 var remaining = Math.Max(0, LimitToString - previousLength);
                 if (LimitToString > 0 && result is not null && result.Length >= remaining)
                 {
@@ -150,6 +152,129 @@ namespace Scriban
         }
 
         internal bool IsObjectToStringActive => _objectToStringLevel != 0;
+
+        // Derived contexts and models may override formatting, so only inline the built-in types.
+        private static bool IsBuiltinContainer([NotNullWhen(true)] object? value)
+        {
+            var type = value?.GetType();
+            return type == typeof(ScriptArray) || type == typeof(ScriptArray<object?>) ||
+                   type == typeof(ScriptObject) || type == typeof(List<object?>) || value is object[];
+        }
+
+        private string FormatContainer(object value)
+        {
+            var result = new StringBuilder();
+            var initialLevel = _objectToStringLevel;
+            TraversalStack<FormatFrame>? parents = null;
+            HashSet<object>? path = null;
+            var frame = new FormatFrame(value);
+            try
+            {
+                if (!TryAppendToString(result, frame.Open)) return result.ToString();
+                while (true)
+                {
+                    if (!frame.MoveNext(out var key, out var item))
+                    {
+                        if (!TryAppendToString(result, frame.Close) || parents is null || parents.Count == 0) break;
+                        path?.Remove(frame.Container);
+                        frame = parents.Pop();
+                        _objectToStringLevel--;
+                        continue;
+                    }
+
+                    CheckAbort();
+                    if (!frame.First && !TryAppendToString(result, ", ")) break;
+                    frame.First = false;
+                    if (key is not null)
+                    {
+                        var name = ScriptObject.IsSimpleKey(key) ? key : ObjectToStringNested(key, result.Length);
+                        if (!TryAppendToString(result, name) || !TryAppendToString(result, ": ")) break;
+                    }
+
+                    // Custom cultures can re-enter conversion from GetFormat and must
+                    // see the reserved prefix and numeric depth in ObjectToStringNested.
+                    if (item is (int or long or double or float or decimal) && CurrentCulture.GetType() == typeof(CultureInfo))
+                    {
+                        if (ObjectRecursionLimit != 0 && _objectToStringLevel >= ObjectRecursionLimit)
+                            throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
+                        if (!TryAppendToString(result, ((IFormattable)item).ToString(null, this))) break;
+                        continue;
+                    }
+
+                    if (!IsBuiltinContainer(item))
+                    {
+                        if (!TryAppendToString(result, ObjectToStringNested(item, result.Length))) break;
+                        continue;
+                    }
+
+                    _objectToStringLevel++;
+                    if (ObjectRecursionLimit != 0 && _objectToStringLevel > ObjectRecursionLimit)
+                        throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
+
+                    // With both guards disabled, a cycle has no terminating prefix. Only
+                    // active ancestors count; shared siblings must still be printed twice.
+                    if (ObjectRecursionLimit == 0 && LimitToString <= 0)
+                    {
+                        path ??= new HashSet<object> { frame.Container };
+                        if (!path.Add(item)) throw new InvalidOperationException("Structure is too deeply nested or contains reference loops.");
+                    }
+
+                    (parents ??= new TraversalStack<FormatFrame>()).Push(frame);
+                    frame = new FormatFrame(item);
+                    if (!TryAppendToString(result, frame.Open)) break;
+                }
+                return result.ToString();
+            }
+            finally
+            {
+                _objectToStringLevel = initialLevel;
+                parents?.Dispose();
+            }
+        }
+
+        private struct FormatFrame
+        {
+            public readonly object Container;
+            public bool First;
+            private int _index;
+            private List<object?>.Enumerator _items;
+            private Dictionary<string, ScriptObject.InternalValue>.Enumerator _members;
+
+            public FormatFrame(object container) : this()
+            {
+                Container = container;
+                First = true;
+                if (container is ScriptArray<object?> array) _items = array.GetEnumerator();
+                else if (container is List<object?> list) _items = list.GetEnumerator();
+                else if (container is ScriptObject obj) _members = obj.Store.GetEnumerator();
+            }
+
+            public string Open => Container is ScriptObject ? "{" : "[";
+            public string Close => Container is ScriptObject ? "}" : "]";
+
+            public bool MoveNext(out string? key, out object? value)
+            {
+                key = null;
+                value = null;
+                if (Container is object?[] array)
+                {
+                    if (_index == array.Length) return false;
+                    value = array[_index++];
+                }
+                else if (Container is not ScriptObject)
+                {
+                    if (!_items.MoveNext()) return false;
+                    value = _items.Current;
+                }
+                else
+                {
+                    if (!_members.MoveNext()) return false;
+                    key = _members.Current.Key;
+                    value = _members.Current.Value.Value;
+                }
+                return true;
+            }
+        }
 
         // Reserve the parent's already formatted prefix while converting a nested value.
         internal string? ObjectToStringNested(object? value, int prefixLength)

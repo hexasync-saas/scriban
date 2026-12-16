@@ -218,8 +218,8 @@ _Pvt_Extensions
 
 .idea/
 
-# Remove artifacts produced by dotnet-releaser
-artifacts-dotnet-releaser/
+# Local release packages
+/nupkg/
 
 # ranger-turtle's notes
 notes.txt

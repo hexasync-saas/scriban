@@ -430,67 +430,30 @@ namespace Scriban.Syntax
 
             private static void CompactSpaces(List<ScriptTrivia> trivias, ref bool previousHasSpaces)
             {
-                for (var i = 0; i < trivias.Count; i++)
+                var write = 0;
+                for (var read = 0; read < trivias.Count; read++)
                 {
-                    var trivia = trivias[i];
-                    var isNewLine = trivia.Type.IsNewLine();
-                    if (trivia.Type.IsSpace() || isNewLine)
+                    var trivia = trivias[read];
+                    if (trivia.Type.IsSpace())
                     {
-                        // If we have a new line we keep it, but we remove any trailing spaces
-                        if (isNewLine)
-                        {
-                            trivias[i] = trivia.WithText(trivia.Text.TrimEndKeepNewLine());
-                            RemoveSpacesBefore(trivias, ref i);
-                        }
-                        else
-                        {
-                            if (previousHasSpaces)
-                            {
-                                trivias.RemoveAt(i);
-                                i--;
-                            }
-                            else
-                            {
-                                // Replace the existing trivia with a single space
-                                trivias[i] = trivia.WithText((ScriptStringSlice) " ");
-                            }
-                        }
-
+                        if (previousHasSpaces) continue;
+                        trivia = trivia.WithText((ScriptStringSlice)" ");
                         previousHasSpaces = true;
                     }
                     else
                     {
-                        previousHasSpaces = false;
-
-                        // Remove any whitespace trivias preceding a semi-colon
-                        if (trivia.Type == ScriptTriviaType.SemiColon)
+                        var newLine = trivia.Type.IsNewLine();
+                        if (newLine || trivia.Type == ScriptTriviaType.SemiColon)
                         {
-                            RemoveSpacesBefore(trivias, ref i);
+                            // At most one space survives any run. Retract it without shifting the suffix.
+                            if (write > 0 && trivias[write - 1].Type.IsSpace()) write--;
+                            if (newLine) trivia = trivia.WithText(trivia.Text.TrimEndKeepNewLine());
                         }
+                        previousHasSpaces = newLine;
                     }
+                    trivias[write++] = trivia;
                 }
-            }
-
-            private static void RemoveSpacesBefore(List<ScriptTrivia> trivias, ref int i)
-            {
-                for (int j = i - 1; j >= 0; j--)
-                {
-                    var previousTrivia = trivias[j];
-                    if (previousTrivia.Type.IsSpace())
-                    {
-                        trivias.RemoveAt(j);
-                        i--;
-                    }
-                    else if (previousTrivia.Type.IsNewLine())
-                    {
-                        trivias[j] = previousTrivia.WithText(previousTrivia.Text.TrimEndKeepNewLine());
-                        break;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
+                if (write < trivias.Count) trivias.RemoveRange(write, trivias.Count - write);
             }
         }
     }

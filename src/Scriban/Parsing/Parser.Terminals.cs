@@ -240,16 +240,8 @@ namespace Scriban.Parsing
                 }
 
                 int exponent = dotIndex - 2;
-                var number = BigInteger.Zero;
-                int digit = 0;
-                for (int i = 2; i < text.Length; i++)
-                {
-                    var c = text[i];
-                    if (c == '.') continue;
-                    number <<= 1;
-                    number |= c == '0' ? 0U : 1U;
-                    digit++;
-                }
+                var digit = text.Length - 3;
+                var number = ReadBinaryMagnitude(text, digit, dotIndex);
 
                 if (isFloat)
                 {
@@ -262,13 +254,7 @@ namespace Scriban.Parsing
             }
             else
             {
-                var number = BigInteger.Zero;
-                for (int i = 2; i < text.Length; i++)
-                {
-                    var c = text[i];
-                    number <<= 1;
-                    number |= c == '0' ? 0U : 1U;
-                }
+                var number = ReadBinaryMagnitude(text, text.Length - 2, -1);
 
                 if (number <= uint.MaxValue)
                 {
@@ -301,6 +287,30 @@ namespace Scriban.Parsing
 
             NextToken(); // Skip the literal
             return Close(literal);
+        }
+
+        private static BigInteger ReadBinaryMagnitude(string text, int digits, int dotIndex)
+        {
+            if (digits <= 64)
+            {
+                ulong value = 0;
+                for (var i = 2; i < text.Length; i++)
+                {
+                    if (i != dotIndex) value = (value << 1) | (text[i] == '0' ? 0U : 1U);
+                }
+                return value;
+            }
+
+            // BigInteger(byte[]) expects little-endian two's complement. Reserve a zero sign bit.
+            var bytes = new byte[digits / 8 + 1];
+            var bit = 0;
+            for (var i = text.Length - 1; i >= 2; i--)
+            {
+                if (i == dotIndex) continue;
+                if (text[i] != '0') bytes[bit >> 3] |= (byte)(1 << (bit & 7));
+                bit++;
+            }
+            return new BigInteger(bytes);
         }
 
         private ScriptLiteral ParseString()
@@ -764,7 +774,7 @@ namespace Scriban.Parsing
             while (true)
             {
                 // Go to the next escape (the lexer verified that there was a following `)
-                var nextOffset = text.IndexOf("`", offset, endOffset - offset + 1, StringComparison.OrdinalIgnoreCase);
+                var nextOffset = text.IndexOf('`', offset, endOffset - offset + 1);
                 if (nextOffset < 0)
                 {
                     break;
@@ -773,7 +783,7 @@ namespace Scriban.Parsing
                 {
                     builder = new StringBuilder(endOffset - startOffset + 1);
                 }
-                builder.Append(text.Substring(offset, nextOffset - offset + 1));
+                builder.Append(text, offset, nextOffset - offset + 1);
                 // Skip the escape ``
                 offset = nextOffset + 2;
             }
@@ -782,7 +792,7 @@ namespace Scriban.Parsing
                 var count = endOffset - offset + 1;
                 if (count > 0)
                 {
-                    builder.Append(text.Substring(offset, count));
+                    builder.Append(text, offset, count);
                 }
                 literal.Value = builder.ToString();
             }

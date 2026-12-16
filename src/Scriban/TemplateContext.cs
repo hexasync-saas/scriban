@@ -20,6 +20,9 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
+#if !SCRIBAN_NO_SYSTEM_TEXT_JSON
+using System.Text.Json;
+#endif
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -149,7 +152,6 @@ namespace Scriban
             LoopLimit = 1000;
             RecursiveLimit = 100;
             LimitToString = 1048576;
-            ObjectRecursionLimit = 20;
             MemberRenamer = StandardMemberRenamer.Default;
 
             RegexTimeOut = TimeSpan.FromSeconds(10);
@@ -194,10 +196,7 @@ namespace Scriban
 
             _keyComparer = keyComparer;
 
-            for (int i = 0; i < _availableReflectionArguments.Length; i++)
-            {
-                _availableReflectionArguments[i] = new object?[i];
-            }
+            _availableReflectionArguments[0] = Array.Empty<object?>();
             _isFunctionCallDisabled = false;
 
             CachedTemplates = new Dictionary<string, Template>();
@@ -286,10 +285,50 @@ namespace Scriban
         /// </remarks>
         public ScriptLimitBehavior OnOutputLimit { get; set; }
 
+        private int? _objectRecursionLimit;
+
         /// <summary>
-        /// Gets or sets the maximum recursion depth while traversing an object graph during the ToString operation.  Default is 20.
+        /// Gets or sets the depth limit for string conversion and array comparison. Defaults to 20.
+        /// An explicitly configured nonzero value also limits <c>object.to_json</c>, counting the leaf value.
         /// </summary>
-        public int ObjectRecursionLimit { get; set; }
+        public int ObjectRecursionLimit
+        {
+            get => _objectRecursionLimit ?? 20;
+            set => _objectRecursionLimit = value;
+        }
+
+        internal int JsonObjectRecursionLimit => _objectRecursionLimit.GetValueOrDefault();
+
+        internal const int DefaultJsonMaxDepth = 256;
+        private int _jsonMaxDepth = DefaultJsonMaxDepth;
+
+        /// <summary>
+        /// Gets or sets the maximum number of nested JSON arrays and objects for
+        /// <c>object.from_json</c> and <c>object.to_json</c>. Defaults to 256.
+        /// Scalar values do not add a level. This setting does not increase <see cref="LoopLimit"/>.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is less than one.</exception>
+        public int JsonMaxDepth
+        {
+            get => _jsonMaxDepth;
+            set => _jsonMaxDepth = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value), "JSON depth must be positive.");
+        }
+
+#if !SCRIBAN_NO_SYSTEM_TEXT_JSON
+        private static readonly JsonSerializerOptions DefaultJsonSerializerOptions = new JsonSerializerOptions { MaxDepth = DefaultJsonMaxDepth + 1 };
+        private JsonSerializerOptions? _jsonSerializerOptions;
+
+        internal JsonSerializerOptions GetJsonSerializerOptions(int depth)
+        {
+            // JsonSerializer checks depth before writing even a scalar. Allow that
+            // last token; Utf8JsonWriter enforces the exact container limit.
+            if (depth == DefaultJsonMaxDepth) return DefaultJsonSerializerOptions;
+            var serializerDepth = depth == int.MaxValue ? depth : depth + 1;
+            if (_jsonSerializerOptions?.MaxDepth != serializerDepth)
+                _jsonSerializerOptions = new JsonSerializerOptions { MaxDepth = serializerDepth };
+            return _jsonSerializerOptions;
+        }
+#endif
 
         /// <summary>
         /// String used for new-line.
@@ -885,8 +924,8 @@ namespace Scriban
 
                     while (index < indexEnd)
                     {
-                        var newLineIndex = text.IndexOf('\n', index);
-                        if (newLineIndex < 0 || newLineIndex >= indexEnd)
+                        var newLineIndex = text.IndexOf('\n', index, Math.Min(indexEnd, text.Length) - index);
+                        if (newLineIndex < 0)
                         {
                             // Write indents if necessary
                             if (_previousTextWasNewLine)
@@ -1054,6 +1093,7 @@ namespace Scriban
 
             CachedTemplates.Clear();
             _memberAccessors.Clear();
+            _listAccessors.Clear();
             BuiltinState.Clear();
             ResetOutputLimitTracking();
         }
@@ -1123,11 +1163,11 @@ namespace Scriban
                 throw new ScriptRuntimeException(span, $"Exceeding recursive depth limit, near to stack overflow");
             }
 
-            _callDepth++;
-            if (RecursiveLimit != 0 && _callDepth > RecursiveLimit)
+            if (RecursiveLimit != 0 && _callDepth >= RecursiveLimit)
             {
                 throw new ScriptRuntimeException(span, $"Exceeding number of recursive depth limit `{RecursiveLimit}` for node: `{node}`"); // unit test: 305-func-error2.txt
             }
+            _callDepth++;
         }
 
         public void ExitRecursive(ScriptNode? node)
@@ -1238,6 +1278,9 @@ namespace Scriban
         {
             StepLoop(span, 1, loopType);
         }
+
+        // Only batch default-loop steps when none could fail at a different source span.
+        internal bool CanBatchLoopSteps(int count) => LoopLimit == 0 || _loopStep <= (long)LoopLimit - count;
 
         internal void StepLoop(SourceSpan span, long stepCount, LoopType loopType = LoopType.Default)
         {
@@ -1544,7 +1587,7 @@ namespace Scriban
                 return null;
             }
 
-            var namedArgumentsValues = new Dictionary<string, object?>();
+            Dictionary<string, object?>? namedArgumentsValues = null;
             foreach (var arg in functionCall.Arguments)
             {
                 if (arg is ScriptNamedArgument namedArg)
@@ -1556,7 +1599,7 @@ namespace Scriban
                     }
 
                     var value = namedArg.Value.Evaluate(this);
-                    namedArgumentsValues[name] = value;
+                    (namedArgumentsValues ??= new Dictionary<string, object?>())[name] = value;
                 }
             }
             return namedArgumentsValues;
@@ -1571,12 +1614,14 @@ namespace Scriban
             var previousTextWasNewLine = _previousTextWasNewLine;
             CurrentIndent = null;
             PushOutput();
-            // Fetch any named argument values before pushing a new local scope, i.e. use the current context for evaluating the named arguments
-            var namedArgumentsValues = FetchNamedArguments(callerContext);
-            // Start new local variables scope
-            PushLocal();
+            var localPushed = false;
             try
             {
+                // Evaluate in the caller's scope, but unwind the output and recursion
+                // frame even when a named argument throws before PushLocal.
+                var namedArgumentsValues = FetchNamedArguments(callerContext);
+                PushLocal();
+                localPushed = true;
                 SetValue(ScriptVariable.Arguments, arguments, true, true);
 
                 if (namedArgumentsValues is not null)
@@ -1597,7 +1642,7 @@ namespace Scriban
             }
             finally
             {
-                PopLocal();
+                if (localPushed) PopLocal();
                 PopOutput();
                 CurrentIndent = previousIndent;
                 _previousTextWasNewLine = previousTextWasNewLine;

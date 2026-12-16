@@ -320,7 +320,7 @@ namespace Scriban
                 return null;
             }
 
-            var namedArgumentsValues = new Dictionary<string, object?>();
+            Dictionary<string, object?>? namedArgumentsValues = null;
             foreach (var arg in functionCall.Arguments)
             {
                 if (arg is ScriptNamedArgument namedArg)
@@ -332,7 +332,7 @@ namespace Scriban
                     }
 
                     var value = await namedArg.Value.EvaluateAsync(this).ConfigureAwait(false);
-                    namedArgumentsValues[name] = value;
+                    (namedArgumentsValues ??= new Dictionary<string, object?>())[name] = value;
                 }
             }
             return namedArgumentsValues;
@@ -436,12 +436,14 @@ namespace Scriban
             var previousTextWasNewLine = _previousTextWasNewLine;
             CurrentIndent = null;
             PushOutput();
-            // Fetch any named argument values before pushing a new local scope, i.e. use the current context for evaluating the named arguments
-            var namedArgumentsValues = await FetchNamedArgumentsAsync(callerContext).ConfigureAwait(false);
-            // Start new local variables scope
-            PushLocal();
+            var localPushed = false;
             try
             {
+                // Evaluate in the caller's scope, but unwind the output and recursion
+                // frame even when a named argument throws before PushLocal.
+                var namedArgumentsValues = await FetchNamedArgumentsAsync(callerContext).ConfigureAwait(false);
+                PushLocal();
+                localPushed = true;
                 SetValue(ScriptVariable.Arguments, arguments, true, true);
 
                 if (namedArgumentsValues is not null)
@@ -462,7 +464,7 @@ namespace Scriban
             }
             finally
             {
-                PopLocal();
+                if (localPushed) PopLocal();
                 PopOutput();
                 CurrentIndent = previousIndent;
                 _previousTextWasNewLine = previousTextWasNewLine;
@@ -509,8 +511,8 @@ namespace Scriban
 
                     while (index < indexEnd)
                     {
-                        var newLineIndex = text.IndexOf('\n', index);
-                        if (newLineIndex < 0 || newLineIndex >= indexEnd)
+                        var newLineIndex = text.IndexOf('\n', index, Math.Min(indexEnd, text.Length) - index);
+                        if (newLineIndex < 0)
                         {
                             // Write indents if necessary
                             if (_previousTextWasNewLine)
@@ -827,28 +829,17 @@ namespace Scriban.Syntax
         /// </summary>
         internal partial class ScientificFunctionCallRewriter
     {
-        private static async ValueTask FlattenBinaryExpressionsAsync(TemplateContext context, ScriptExpression expression, List<BinaryExpressionOrOperator> expressions)
+        private static async ValueTask FlattenBinaryExpressionsAsync(TemplateContext context, ScriptBinaryExpression expression, List<BinaryExpressionOrOperator> expressions)
         {
-            while (true)
+            // The original traversal cloned both operands and the token before probing,
+            // but read the root operator only after the last left-hand probe.
+            var rootIndex = SnapshotParts(expression, expressions);
+            for (var i = 0; i < expressions.Count; i += 2)
             {
-                if (!(expression is ScriptBinaryExpression binaryExpression))
-                {
-                    expressions.Add(new BinaryExpressionOrOperator(expression, await GetFunctionCallKindAsync(context, expression).ConfigureAwait(false)));
-                    return;
-                }
-
-                if (binaryExpression.Left is null || binaryExpression.Right is null)
-                {
-                    throw new ScriptRuntimeException(binaryExpression.Span, "Invalid binary expression while rewriting a scientific expression.");
-                }
-
-                var left = (ScriptExpression)binaryExpression.Left.Clone();
-                var right = (ScriptExpression)binaryExpression.Right.Clone();
-                var token = binaryExpression.OperatorToken is not null ? (ScriptToken)binaryExpression.OperatorToken.Clone() : null;
-                await FlattenBinaryExpressionsAsync(context, left, expressions).ConfigureAwait(false);
-                expressions.Add(new BinaryExpressionOrOperator(binaryExpression.Operator, token));
-                // Iterate on right (equivalent to tail recursive call)
-                expression = right;
+                var operand = expressions[i].Expression!; // In-order parts alternate operands and operators.
+                var kind = await GetFunctionCallKindAsync(context, operand).ConfigureAwait(false);
+                if (kind != FunctionCallKind.None) expressions[i] = new BinaryExpressionOrOperator(operand, kind);
+                if (i + 1 == rootIndex) expressions[rootIndex] = new BinaryExpressionOrOperator(expression.Operator, expressions[rootIndex].OperatorToken);
             }
         }
 
@@ -1299,6 +1290,7 @@ namespace Scriban.Syntax
                 var loopState = CreateLoopState();
                 context.SetLoopVariable(GetLoopVariable(context), loopState);
                 var it = list.GetEnumerator();
+                using var disposable = it as IDisposable;
                 loopState.SetEnumerable(list, it);
                 bool enteredLoop = false;
                 if (it.MoveNext())
